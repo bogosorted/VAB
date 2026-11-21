@@ -68,8 +68,45 @@ class WhisperEngine {
                 // Menos de 180ms ou silêncio absoluto: evita alucinação clássica do Whisper
                 return@withContext ""
             }
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-            WhisperJni.nativeTranscribe(ctxPtr, samples, language, threads).trim()
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val rawText = WhisperJni.nativeTranscribe(ctxPtr, samples, language, threads).trim()
+            normalizePtColloquialTimes(rawText)
+        }
+    }
+
+    companion object {
+        /**
+         * Corrige os vícios do Whisper em PT-BR:
+         * - "X e meia" transcrito como "X,6" ("meia" = 6) ou "X,5" (meia hora = 0.5) -> "Xh30"
+         * - "X,15" / "X,30" / "X,45" -> "Xh15" / "Xh30" / "Xh45"
+         * - "Segunda / Terça / Quarta / Quinta / Sexta" antes de horário abreviadas pelo Whisper como "2/", "3/", "4/", "5/", "6/"
+         */
+        fun normalizePtColloquialTimes(text: String): String {
+            if (text.isBlank()) return text
+            val slashDayMap = mapOf(
+                "2" to "segunda-feira",
+                "3" to "terça-feira",
+                "4" to "quarta-feira",
+                "5" to "quinta-feira",
+                "6" to "sexta-feira"
+            )
+            var s = text
+            s = s.replace(Regex("""\b([2-6])\s*/\s*(?=\d{1,2}(?:[:h,.]\d{1,2}|\s*h|\s+e\s+))""")) { m ->
+                val dayName = slashDayMap[m.groupValues[1]] ?: m.value
+                "$dayName às "
+            }
+            return s
+                .replace(Regex("""\b([01]?\d|2[0-3])[,.](15|20|30|40|45|50)\b""")) { m ->
+                    "${m.groupValues[1]}h${m.groupValues[2]}"
+                }
+                .replace(Regex("""\b([01]?\d|2[0-3])[,.][56]\b""")) { m ->
+                    "${m.groupValues[1]}h30"
+                }
+                .replace(Regex("""(?i)\b([01]?\d|2[0-3])\s+e\s+(?:meia|6)\b""")) { m ->
+                    "${m.groupValues[1]}h30"
+                }
+                .replace(Regex("""(?i)\bmeio[- ]?dia\s+e\s+(?:meia|6)\b"""), "12h30")
+                .replace(Regex("""(?i)\bmeia[- ]?noite\s+e\s+(?:meia|6)\b"""), "00h30")
         }
     }
 

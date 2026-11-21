@@ -1,35 +1,53 @@
 package com.aragao.vab
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -37,43 +55,73 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyVisualState
+import com.aragao.vab.core.buddy.FacePattern
 import com.aragao.vab.ui.VabViewModel
 import com.aragao.vab.ui.screens.BoardScreen
 import com.aragao.vab.ui.screens.QueueScreen
 import com.aragao.vab.ui.screens.SettingsScreen
-import com.aragao.vab.ui.theme.VabPalette
 import com.aragao.vab.ui.theme.VabTheme
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 
 class MainActivity : ComponentActivity() {
-    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(
-                Color.parseColor("#FFF7F5F0"),
-                Color.parseColor("#FFE2E0D8")
-            ),
-            navigationBarStyle = SystemBarStyle.light(
-                Color.parseColor("#FFFFFFFF"),
-                Color.parseColor("#FFE2E0D8")
-            )
+            statusBarStyle = SystemBarStyle.dark(Color.parseColor("#FF0A0D10")),
+            navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B"))
         )
 
         setContent {
-            VabTheme {
-                val vm: VabViewModel = viewModel()
+            val vm: VabViewModel = viewModel()
+            val settings by vm.settingsFlow.collectAsState()
+
+            LaunchedEffect(settings.darkTheme) {
+                if (settings.darkTheme) {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B")),
+                        navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B"))
+                    )
+                } else {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(
+                            Color.parseColor("#FFF9F7F0"),
+                            Color.parseColor("#FFCDD0C2")
+                        ),
+                        navigationBarStyle = SystemBarStyle.light(
+                            Color.parseColor("#FFF9F7F0"),
+                            Color.parseColor("#FFCDD0C2")
+                        )
+                    )
+                }
+            }
+
+            VabTheme(darkTheme = settings.darkTheme) {
+                val colors = VabTheme.colors
                 val context = LocalContext.current
 
-                var currentTab by remember { mutableIntStateOf(0) }
+                var showTopDrawer by remember { mutableStateOf(false) }
+                var drawerTab by remember { mutableIntStateOf(0) } // 0=Bastidores | 1=Buddy & Ajustes
+                val lifecycleOwner = LocalLifecycleOwner.current
+                val onboardingPrefs = remember(context) {
+                    context.getSharedPreferences("vab_onboarding", Context.MODE_PRIVATE)
+                }
+                var showStartupOverlayDialog by remember { mutableStateOf(false) }
+                var pendingStartupOverlayEnable by remember { mutableStateOf(false) }
+
                 var hasMicPerm by remember {
                     mutableStateOf(
                         ContextCompat.checkSelfPermission(
@@ -91,6 +139,24 @@ class MainActivity : ComponentActivity() {
                             context,
                             Manifest.permission.RECORD_AUDIO
                         ) == PackageManager.PERMISSION_GRANTED
+                    if (!Settings.canDrawOverlays(context) && !onboardingPrefs.getBoolean("asked_overlay_on_start", false)) {
+                        showStartupOverlayDialog = true
+                    }
+                }
+
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME && pendingStartupOverlayEnable) {
+                            pendingStartupOverlayEnable = false
+                            if (Settings.canDrawOverlays(context)) {
+                                vm.setFloatingBubbleEnabled(true)
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose {
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                    }
                 }
 
                 LaunchedEffect(Unit) {
@@ -108,25 +174,30 @@ class MainActivity : ComponentActivity() {
                     }
                     if (toRequest.isNotEmpty()) {
                         permissionLauncher.launch(toRequest.toTypedArray())
+                    } else if (!Settings.canDrawOverlays(context) && !onboardingPrefs.getBoolean("asked_overlay_on_start", false)) {
+                        showStartupOverlayDialog = true
                     }
                 }
 
                 val buddyDna by vm.buddyDnaFlow.collectAsState()
-                LaunchedEffect(buddyDna) {
-                    AppIconManager.updateActivityTaskDescription(this@MainActivity, buddyDna)
-                }
                 val board by vm.boardFlow.collectAsState()
                 val rawMd by vm.rawMarkdownFlow.collectAsState()
                 val queueItems by vm.queueItemsFlow.collectAsState()
                 val activeQueueCount by vm.activeQueueCountFlow.collectAsState()
-                val settings by vm.settingsFlow.collectAsState()
+                val liveThinking by vm.liveThinkingFlow.collectAsState()
                 val modelStatus by vm.modelStatusFlow.collectAsState()
                 val isRecordingVoice by vm.isRecordingInApp.collectAsState()
                 val isTypingInApp by vm.isTypingInApp.collectAsState()
                 val voiceAmplitude by vm.inAppAmplitude.collectAsState()
+                val liveSpeechPreview by vm.liveSpeechPreviewFlow.collectAsState()
                 val celebrationTs by vm.celebrationTimestampFlow.collectAsState()
                 val importingModel by vm.importingModel.collectAsState()
                 val latestInvalidNotice by vm.latestInvalidNoticeFlow.collectAsState()
+                val latestMemoryNotice by vm.latestMemoryNoticeFlow.collectAsState()
+
+                LaunchedEffect(buddyDna, settings.darkBrandIcon) {
+                    AppIconManager.updateActivityTaskDescription(this@MainActivity, buddyDna, settings.darkBrandIcon)
+                }
 
                 var isCelebrating by remember { mutableStateOf(false) }
                 LaunchedEffect(celebrationTs) {
@@ -137,149 +208,325 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val idleStates = remember {
-                    listOf(
-                        BuddyVisualState.IDLE_CHILL,
-                        BuddyVisualState.IDLE_CHILL,
-                        BuddyVisualState.IDLE_CURIOUS,
-                        BuddyVisualState.IDLE_CHILL,
-                        BuddyVisualState.IDLE_SLEEPY
-                    )
-                }
-                var idleMoodIndex by remember { mutableIntStateOf(0) }
-                LaunchedEffect(Unit) {
-                    while (true) {
-                        delay(20000L)
-                        idleMoodIndex = (idleMoodIndex + 1) % idleStates.size
-                    }
-                }
-
                 val buddyVisualState = when {
                     isRecordingVoice -> BuddyVisualState.LISTENING
                     isTypingInApp -> BuddyVisualState.NOTING
                     isCelebrating -> BuddyVisualState.CELEBRATING
-                    activeQueueCount > 0 -> BuddyVisualState.ORGANIZING
+                    latestInvalidNotice != null -> BuddyVisualState.QUESTION
+                    liveThinking != null || activeQueueCount > 0 -> BuddyVisualState.THINKING
                     board.hasUrgentDueOrOverdueP1(LocalDate.now().toString()) -> BuddyVisualState.IDLE_STRESSED_P1
-                    else -> idleStates[idleMoodIndex]
+                    else -> BuddyVisualState.IDLE_CHILL
                 }
 
-                val imeVisible = WindowInsets.isImeVisible
+                val facePattern = remember(settings.facePatternName) {
+                    FacePattern.fromName(settings.facePatternName)
+                }
 
-                Scaffold(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    bottomBar = {
-                        if (!imeVisible) {
-                            androidx.compose.foundation.layout.Column {
-                                HorizontalDivider(thickness = 1.dp, color = VabPalette.CardBorder)
-                                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                                    NavigationBarItem(
-                                        selected = currentTab == 0,
-                                        onClick = { currentTab = 0 },
-                                        icon = { Icon(Icons.Default.Dashboard, contentDescription = null) },
-                                        label = { Text("Fichário") }
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentTab == 1,
-                                        onClick = { currentTab = 1 },
-                                        icon = {
-                                            BadgedBox(
-                                                badge = {
-                                                    if (activeQueueCount > 0) {
-                                                        Badge { Text(activeQueueCount.toString()) }
-                                                    }
-                                                }
-                                            ) {
-                                                Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null)
+                BackHandler(enabled = showTopDrawer) {
+                    showTopDrawer = false
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.canvasBg)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    // Visão 1: Folha de Notas Limpa
+                    BoardScreen(
+                        buddyVisualState = buddyVisualState,
+                        facePattern = facePattern,
+                        audioAmplitude = voiceAmplitude,
+                        isRecordingVoice = isRecordingVoice,
+                        liveSpeechPreview = liveSpeechPreview,
+                        isTypingInApp = isTypingInApp,
+                        activeQueueCount = activeQueueCount,
+                        liveThinking = liveThinking,
+                        activeStageLabel = modelStatus.inferenceStage.takeIf { it != com.aragao.vab.core.ai.AiInferenceStage.IDLE }?.shortLabel,
+                        board = board,
+                        rawMarkdown = rawMd,
+                        queueItems = queueItems,
+                        latestInvalidNotice = latestInvalidNotice,
+                        latestMemoryNotice = latestMemoryNotice,
+                        hasMicPermission = hasMicPerm,
+                        onRequestMicPermission = {
+                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                        },
+                        onDismissInvalidNotice = vm::dismissInvalidNotice,
+                        onDismissMemoryNotice = vm::dismissMemoryNotice,
+                        onOpenTopDrawer = { openQueueFirst ->
+                            drawerTab = if (openQueueFirst) 0 else 1
+                            if (drawerTab == 1) vm.refreshModels()
+                            showTopDrawer = true
+                        },
+                        onToggleTicket = vm::toggleTicket,
+                        onDeleteTicket = vm::deleteTicket,
+                        onUpdateTicketInline = vm::updateTicketInline,
+                        onUpdateTicketSchedule = vm::updateTicketSchedule,
+                        onCreateManualNote = vm::createManualNote,
+                        onAddSectionTab = vm::addSectionTab,
+                        onRemoveSectionTab = vm::removeSectionTab,
+                        onSetRawEditorLocked = vm::setRawEditorLocked,
+                        onSaveRawMarkdown = vm::saveRawMarkdownAndUnlock,
+                        onTypingChanged = vm::setTypingInApp,
+                        onEnqueueQuickText = vm::enqueueQuickText,
+                        onStartVoiceRecord = { vm.startInAppVoiceRecording(holdToTalk = true) },
+                        onSetVoiceHoldMode = vm::setInAppVoiceHoldMode,
+                        onFinishVoiceRecord = vm::finishInAppVoiceRecording,
+                        onCancelVoiceRecord = vm::cancelInAppVoiceRecording
+                    )
+
+                    // Visão 2: Gaveta Superior (Bastidores + Buddy & Ajustes)
+                    AnimatedVisibility(
+                        visible = showTopDrawer,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(androidx.compose.ui.graphics.Color(0xFF0A1417).copy(alpha = 0.62f))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { showTopDrawer = false }
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = showTopDrawer,
+                        enter = slideInVertically(initialOffsetY = { -it }),
+                        exit = slideOutVertically(targetOffsetY = { -it })
+                    ) {
+                        Surface(
+                            color = colors.canvasBg,
+                            shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
+                            border = BorderStroke(1.2.dp, colors.clayOrange),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .fillMaxHeight(0.86f)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {}
+                        ) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Surface(color = colors.cardSurface) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column {
+                                                Text(
+                                                    text = "GAVETA SUPERIOR",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.clayOrange
+                                                )
+                                                Text(
+                                                    text = "Bastidores e Ajustes",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = colors.inkPrimary
+                                                )
                                             }
-                                        },
-                                        label = { Text("Bastidores") }
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentTab == 2,
-                                        onClick = {
-                                            vm.refreshModels()
-                                            currentTab = 2
-                                        },
-                                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                        label = { Text("Buddy") }
-                                    )
+                                            Surface(
+                                                color = colors.mutedSurface,
+                                                shape = RoundedCornerShape(6.dp),
+                                                border = BorderStroke(1.dp, colors.ruleBorder),
+                                                modifier = Modifier.clickable { showTopDrawer = false }
+                                            ) {
+                                                Text(
+                                                    text = "Fechar",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            val queueActive = drawerTab == 0
+                                            Surface(
+                                                color = if (queueActive) colors.deepCyan else colors.mutedSurface,
+                                                shape = RoundedCornerShape(6.dp),
+                                                border = BorderStroke(1.dp, if (queueActive) colors.clayOrange else colors.ruleBorder),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable { drawerTab = 0 }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(vertical = 8.dp),
+                                                    horizontalArrangement = Arrangement.Center,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Image(
+                                                        painter = painterResource(id = R.drawable.ic_queue_pipeline),
+                                                        contentDescription = null,
+                                                        colorFilter = if (queueActive) {
+                                                            ColorFilter.tint(androidx.compose.ui.graphics.Color.White)
+                                                        } else {
+                                                            colors.iconTint?.let { ColorFilter.tint(it) }
+                                                        },
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = if (activeQueueCount > 0) "Bastidores ($activeQueueCount)" else "Bastidores",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = if (queueActive) androidx.compose.ui.graphics.Color.White else colors.inkPrimary
+                                                    )
+                                                }
+                                            }
+
+                                            val settingsActive = drawerTab == 1
+                                            Surface(
+                                                color = if (settingsActive) colors.deepCyan else colors.mutedSurface,
+                                                shape = RoundedCornerShape(6.dp),
+                                                border = BorderStroke(1.dp, if (settingsActive) colors.clayOrange else colors.ruleBorder),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable {
+                                                        vm.refreshModels()
+                                                        drawerTab = 1
+                                                    }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(vertical = 8.dp),
+                                                    horizontalArrangement = Arrangement.Center,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Image(
+                                                        painter = painterResource(id = R.drawable.ic_settings_drawer),
+                                                        contentDescription = null,
+                                                        colorFilter = if (settingsActive) {
+                                                            ColorFilter.tint(androidx.compose.ui.graphics.Color.White)
+                                                        } else {
+                                                            colors.iconTint?.let { ColorFilter.tint(it) }
+                                                        },
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Buddy & Ajustes",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = if (settingsActive) androidx.compose.ui.graphics.Color.White else colors.inkPrimary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        HorizontalDivider(thickness = 1.dp, color = colors.ruleBorder)
+                                    }
+                                }
+
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (drawerTab == 0) {
+                                        QueueScreen(
+                                            items = queueItems,
+                                            modelStatus = modelStatus,
+                                            liveThinking = liveThinking,
+                                            onUndo = vm::undoQueueItem,
+                                            onReprocess = vm::reprocessQueueItem,
+                                            onCancel = vm::cancelQueueItem,
+                                            onClearHistory = vm::clearHistory
+                                        )
+                                    } else {
+                                        SettingsScreen(
+                                            buddyDna = buddyDna,
+                                            settings = settings,
+                                            modelStatus = modelStatus,
+                                            importingModel = importingModel,
+                                            hasMicPermission = hasMicPerm,
+                                            onRequestMicPermission = {
+                                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                            },
+                                            onSelectFacePattern = vm::setFacePatternName,
+                                            onSetDarkTheme = vm::setDarkTheme,
+                                            onSetDarkBrandIcon = vm::setDarkBrandIcon,
+                                            onPinBuddyIcon = {
+                                                AppIconManager.pinExactBuddyShortcut(context, buddyDna, settings.darkBrandIcon)
+                                            },
+                                            onToggleFloatingBubble = vm::setFloatingBubbleEnabled,
+                                            onToggleNativeSpeech = vm::setUseNativeAndroidSpeech,
+                                            onRemoveBuddyMemory = vm::removeBuddyMemory,
+                                            onClearBuddyMemories = vm::clearBuddyMemories,
+                                            onUpdateSections = vm::updateSections,
+                                            onUpdatePersonalContext = vm::updatePersonalContext,
+                                            onBindExternalFolder = vm::bindExternalSafFolder,
+                                            onUnlinkExternalFolder = vm::unlinkExternalSafFolder,
+                                            onImportCustomGguf = vm::importCustomGgufModel,
+                                            onResetDefaultGguf = vm::resetToDefaultSlmModel,
+                                            onImportCustomWhisper = vm::importCustomWhisperModel,
+                                            onResetDefaultWhisper = vm::resetToDefaultWhisperModel
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                    ) {
-                        when (currentTab) {
-                            0 -> BoardScreen(
-                                buddyDna = buddyDna,
-                                buddyVisualState = buddyVisualState,
-                                audioAmplitude = voiceAmplitude,
-                                isRecordingVoice = isRecordingVoice,
-                                isTypingInApp = isTypingInApp,
-                                activeQueueCount = activeQueueCount,
-                                board = board,
-                                rawMarkdown = rawMd,
-                                queueItems = queueItems,
-                                latestInvalidNotice = latestInvalidNotice,
-                                onDismissInvalidNotice = vm::dismissInvalidNotice,
-                                onOpenQueueTab = { currentTab = 1 },
-                                onToggleTicket = vm::toggleTicket,
-                                onDeleteTicket = vm::deleteTicket,
-                                onUpdateTicketSchedule = vm::updateTicketSchedule,
-                                onAddSectionTab = vm::addSectionTab,
-                                onRemoveSectionTab = vm::removeSectionTab,
-                                onSetRawEditorLocked = vm::setRawEditorLocked,
-                                onSaveRawMarkdown = vm::saveRawMarkdownAndUnlock,
-                                onTypingChanged = vm::setTypingInApp,
-                                onEnqueueQuickText = vm::enqueueQuickText,
-                                onToggleVoiceRecord = {
-                                    if (!hasMicPerm) {
-                                        permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                    } else {
-                                        vm.toggleInAppVoiceRecording()
+
+                    if (showStartupOverlayDialog) {
+                        AlertDialog(
+                            onDismissRequest = {
+                                onboardingPrefs.edit().putBoolean("asked_overlay_on_start", true).apply()
+                                showStartupOverlayDialog = false
+                            },
+                            containerColor = colors.cardSurface,
+                            titleContentColor = colors.inkPrimary,
+                            textContentColor = colors.inkMuted,
+                            title = { Text("Permitir Buddy por cima dos apps?") },
+                            text = {
+                                Text("Ative a permissão de sobrepor outros apps para ditar notas e controlar suas tarefas com a bolha flutuante em qualquer tela.")
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        onboardingPrefs.edit().putBoolean("asked_overlay_on_start", true).apply()
+                                        pendingStartupOverlayEnable = true
+                                        showStartupOverlayDialog = false
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                        )
                                     }
+                                ) {
+                                    Text("Liberar")
                                 }
-                            )
-                            1 -> QueueScreen(
-                                items = queueItems,
-                                modelStatus = modelStatus,
-                                onUndo = vm::undoQueueItem,
-                                onReprocess = vm::reprocessQueueItem,
-                                onClearHistory = vm::clearHistory,
-                                onForceReleaseRam = vm::forceReleaseRam
-                            )
-                            2 -> SettingsScreen(
-                                buddyDna = buddyDna,
-                                settings = settings,
-                                modelStatus = modelStatus,
-                                importingModel = importingModel,
-                                hasMicPermission = hasMicPerm,
-                                onRequestMicPermission = {
-                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                },
-                                onRandomizeBuddy = vm::randomizeBuddy,
-                                onResetDefaultBuddy = vm::resetDefaultBuddy,
-                                onPinBuddyIcon = {
-                                    AppIconManager.pinExactBuddyShortcut(context, buddyDna)
-                                },
-                                onToggleFloatingBubble = vm::setFloatingBubbleEnabled,
-                                onUpdateSections = vm::updateSections,
-                                onUpdatePersonalContext = vm::updatePersonalContext,
-                                onBindExternalFolder = vm::bindExternalSafFolder,
-                                onUnlinkExternalFolder = vm::unlinkExternalSafFolder,
-                                onImportCustomGguf = vm::importCustomGgufModel,
-                                onResetDefaultGguf = vm::resetToDefaultSlmModel,
-                                onImportCustomWhisper = vm::importCustomWhisperModel,
-                                onResetDefaultWhisper = vm::resetToDefaultWhisperModel
-                            )
-                        }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        onboardingPrefs.edit().putBoolean("asked_overlay_on_start", true).apply()
+                                        showStartupOverlayDialog = false
+                                    }
+                                ) {
+                                    Text("Agora não", color = colors.inkMuted)
+                                }
+                            }
+                        )
                     }
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        (application as? VabApplication)?.queueOrchestrator?.releaseRamIfQueueIdle()
+    }
+
+    override fun onDestroy() {
+        (application as? VabApplication)?.queueOrchestrator?.releaseRamIfQueueIdle()
+        super.onDestroy()
     }
 }

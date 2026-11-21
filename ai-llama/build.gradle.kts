@@ -12,8 +12,8 @@ android {
         minSdk = 26
 
         ndk {
-            // Focado em arm64-v8a (celulares Android físicos modernos); adicione "x86_64" se usar emulador no PC
-            abiFilters += listOf("arm64-v8a")
+            // arm64-v8a (Galaxy A54) + x86_64 (VM Android KVM no PC)
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
 
         externalNativeBuild {

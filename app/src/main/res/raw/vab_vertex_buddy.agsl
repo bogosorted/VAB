@@ -1,0 +1,215 @@
+// VAB monocromático + outline branco (AGSL / RuntimeShader, Android 13+). GERADO por generate_brand_assets.py.
+// Mesma geometria dos SVG/PNG e do WebGL do index.html. Zero degradê, zero holográfico, zero scanline.
+// uBgAlpha = 0.0 deixa o fundo transparente para o FloatingBubbleService.kt (sem moldura ao redor).
+
+uniform float2 uResolution;
+uniform float  uTime;
+uniform float  uPrevMode;   // 0=Idle | 1=Spiky | 2=Question | 3=Exclaim | 4=Terminal | 5=Checkmark
+uniform float  uCurrMode;
+uniform float  uMorph;      // 0.0 .. 1.0
+uniform float  uSpike;      // 0.0 (anel) .. 1.2 (14 espinhos longos)
+uniform float  uOutlineW;   // 0.008 .. 0.036 (0.018 = poster)
+uniform float  uBgAlpha;    // 1.0 = Petrol Night | 0.0 = transparente
+
+void polyEdge(float2 p, float2 a, float2 b, inout float d, inout float s) {
+    float2 e = b - a;
+    float2 w = p - a;
+    float2 q = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+    d = min(d, dot(q, q));
+    bool c1 = p.y >= a.y;
+    bool c2 = p.y < b.y;
+    bool c3 = e.x * w.y > e.y * w.x;
+    if ((c1 && c2 && c3) || (!c1 && !c2 && !c3)) s = -s;
+}
+
+float sdfIdle0(float2 p) {
+    float d = dot(p - float2(-0.11328, -0.15625), p - float2(-0.11328, -0.15625));
+    float s = 1.0;
+    polyEdge(p, float2(-0.11328, -0.15625), float2(0.10000, -0.15625), d, s);
+    polyEdge(p, float2(0.10000, -0.15625), float2(0.17969, -0.07656), d, s);
+    polyEdge(p, float2(0.17969, -0.07656), float2(0.17969, 0.08984), d, s);
+    polyEdge(p, float2(0.17969, 0.08984), float2(0.11328, 0.15625), d, s);
+    polyEdge(p, float2(0.11328, 0.15625), float2(-0.10000, 0.15625), d, s);
+    polyEdge(p, float2(-0.10000, 0.15625), float2(-0.17969, 0.07656), d, s);
+    polyEdge(p, float2(-0.17969, 0.07656), float2(-0.17969, -0.08984), d, s);
+    polyEdge(p, float2(-0.17969, -0.08984), float2(-0.11328, -0.15625), d, s);
+    return s * sqrt(d);
+}
+float sdfIdle(float2 p) { return sdfIdle0(p); }
+float sdfQuestion0(float2 p) {
+    float d = dot(p - float2(-0.21094, -0.20312), p - float2(-0.21094, -0.20312));
+    float s = 1.0;
+    polyEdge(p, float2(-0.21094, -0.20312), float2(-0.12500, -0.30469), d, s);
+    polyEdge(p, float2(-0.12500, -0.30469), float2(0.14844, -0.30469), d, s);
+    polyEdge(p, float2(0.14844, -0.30469), float2(0.23047, -0.21484), d, s);
+    polyEdge(p, float2(0.23047, -0.21484), float2(0.23047, -0.03516), d, s);
+    polyEdge(p, float2(0.23047, -0.03516), float2(0.12500, 0.05469), d, s);
+    polyEdge(p, float2(0.12500, 0.05469), float2(0.06641, 0.07031), d, s);
+    polyEdge(p, float2(0.06641, 0.07031), float2(0.06641, 0.14844), d, s);
+    polyEdge(p, float2(0.06641, 0.14844), float2(-0.06250, 0.14844), d, s);
+    polyEdge(p, float2(-0.06250, 0.14844), float2(-0.06250, 0.01562), d, s);
+    polyEdge(p, float2(-0.06250, 0.01562), float2(0.03906, -0.01953), d, s);
+    polyEdge(p, float2(0.03906, -0.01953), float2(0.03906, -0.06641), d, s);
+    polyEdge(p, float2(0.03906, -0.06641), float2(-0.10938, -0.06641), d, s);
+    polyEdge(p, float2(-0.10938, -0.06641), float2(-0.21094, -0.11719), d, s);
+    polyEdge(p, float2(-0.21094, -0.11719), float2(-0.21094, -0.20312), d, s);
+    return s * sqrt(d);
+}
+float sdfQuestion1(float2 p) {
+    float d = dot(p - float2(-0.06445, 0.21094), p - float2(-0.06445, 0.21094));
+    float s = 1.0;
+    polyEdge(p, float2(-0.06445, 0.21094), float2(0.06445, 0.21094), d, s);
+    polyEdge(p, float2(0.06445, 0.21094), float2(0.06445, 0.31250), d, s);
+    polyEdge(p, float2(0.06445, 0.31250), float2(-0.06445, 0.31250), d, s);
+    polyEdge(p, float2(-0.06445, 0.31250), float2(-0.06445, 0.21094), d, s);
+    return s * sqrt(d);
+}
+float sdfQuestion(float2 p) { return min(sdfQuestion0(p), sdfQuestion1(p)); }
+float sdfExclaim0(float2 p) {
+    float d = dot(p - float2(-0.13281, -0.30469), p - float2(-0.13281, -0.30469));
+    float s = 1.0;
+    polyEdge(p, float2(-0.13281, -0.30469), float2(0.13281, -0.30469), d, s);
+    polyEdge(p, float2(0.13281, -0.30469), float2(0.16016, -0.27734), d, s);
+    polyEdge(p, float2(0.16016, -0.27734), float2(0.09375, 0.09766), d, s);
+    polyEdge(p, float2(0.09375, 0.09766), float2(0.06641, 0.13281), d, s);
+    polyEdge(p, float2(0.06641, 0.13281), float2(-0.06641, 0.13281), d, s);
+    polyEdge(p, float2(-0.06641, 0.13281), float2(-0.09375, 0.09766), d, s);
+    polyEdge(p, float2(-0.09375, 0.09766), float2(-0.16016, -0.27734), d, s);
+    polyEdge(p, float2(-0.16016, -0.27734), float2(-0.13281, -0.30469), d, s);
+    return s * sqrt(d);
+}
+float sdfExclaim1(float2 p) {
+    float d = dot(p - float2(-0.04688, 0.20312), p - float2(-0.04688, 0.20312));
+    float s = 1.0;
+    polyEdge(p, float2(-0.04688, 0.20312), float2(0.04688, 0.20312), d, s);
+    polyEdge(p, float2(0.04688, 0.20312), float2(0.07031, 0.22656), d, s);
+    polyEdge(p, float2(0.07031, 0.22656), float2(0.07031, 0.28125), d, s);
+    polyEdge(p, float2(0.07031, 0.28125), float2(0.04688, 0.30469), d, s);
+    polyEdge(p, float2(0.04688, 0.30469), float2(-0.04688, 0.30469), d, s);
+    polyEdge(p, float2(-0.04688, 0.30469), float2(-0.07031, 0.28125), d, s);
+    polyEdge(p, float2(-0.07031, 0.28125), float2(-0.07031, 0.22656), d, s);
+    polyEdge(p, float2(-0.07031, 0.22656), float2(-0.04688, 0.20312), d, s);
+    return s * sqrt(d);
+}
+float sdfExclaim(float2 p) { return min(sdfExclaim0(p), sdfExclaim1(p)); }
+float sdfTerminal0(float2 p) {
+    float d = dot(p - float2(-0.17188, -0.12500), p - float2(-0.17188, -0.12500));
+    float s = 1.0;
+    polyEdge(p, float2(-0.17188, -0.12500), float2(0.16406, -0.12500), d, s);
+    polyEdge(p, float2(0.16406, -0.12500), float2(0.21094, -0.07812), d, s);
+    polyEdge(p, float2(0.21094, -0.07812), float2(0.21094, 0.08594), d, s);
+    polyEdge(p, float2(0.21094, 0.08594), float2(0.17188, 0.12500), d, s);
+    polyEdge(p, float2(0.17188, 0.12500), float2(-0.16406, 0.12500), d, s);
+    polyEdge(p, float2(-0.16406, 0.12500), float2(-0.21094, 0.07812), d, s);
+    polyEdge(p, float2(-0.21094, 0.07812), float2(-0.21094, -0.08594), d, s);
+    polyEdge(p, float2(-0.21094, -0.08594), float2(-0.17188, -0.12500), d, s);
+    return s * sqrt(d);
+}
+float sdfTerminal(float2 p) { return sdfTerminal0(p); }
+float sdfCheckmark0(float2 p) {
+    float d = dot(p - float2(-0.29688, -0.00391), p - float2(-0.29688, -0.00391));
+    float s = 1.0;
+    polyEdge(p, float2(-0.29688, -0.00391), float2(-0.18359, -0.10938), d, s);
+    polyEdge(p, float2(-0.18359, -0.10938), float2(-0.04297, 0.03125), d, s);
+    polyEdge(p, float2(-0.04297, 0.03125), float2(0.19531, -0.24609), d, s);
+    polyEdge(p, float2(0.19531, -0.24609), float2(0.31250, -0.14844), d, s);
+    polyEdge(p, float2(0.31250, -0.14844), float2(0.03125, 0.25391), d, s);
+    polyEdge(p, float2(0.03125, 0.25391), float2(-0.11328, 0.25391), d, s);
+    polyEdge(p, float2(-0.11328, 0.25391), float2(-0.29688, -0.00391), d, s);
+    return s * sqrt(d);
+}
+float sdfCheckmark(float2 p) { return sdfCheckmark0(p); }
+float sdfSpiky(float2 p, float k) {
+    // 14 espinhos: vertices externos interpolam entre o anel interno e o raio final (k)
+    float2 v0 = float2(0.00000, -1.00000) * (0.21875 + 0.15479 * k);
+    float2 v1 = float2(0.04654, -0.20389);
+    float2 v2 = float2(0.43388, -0.90097) * (0.21875 + 0.10251 * k);
+    float2 v3 = float2(0.12226, -0.15331);
+    float2 v4 = float2(0.78183, -0.62349) * (0.21875 + 0.16336 * k);
+    float2 v5 = float2(0.19681, -0.09478);
+    float2 v6 = float2(0.97493, -0.22252) * (0.21875 + 0.06713 * k);
+    float2 v7 = float2(0.19319, 0.00000);
+    float2 v8 = float2(0.97493, 0.22252) * (0.21875 + 0.14884 * k);
+    float2 v9 = float2(0.19292, 0.09291);
+    float2 v10 = float2(0.78183, 0.62349) * (0.21875 + 0.04088 * k);
+    float2 v11 = float2(0.12688, 0.15910);
+    float2 v12 = float2(0.43388, 0.90097) * (0.21875 + 0.12961 * k);
+    float2 v13 = float2(0.04468, 0.19574);
+    float2 v14 = float2(0.00000, 1.00000) * (0.21875 + 0.04435 * k);
+    float2 v15 = float2(-0.04808, 0.21065);
+    float2 v16 = float2(-0.43388, 0.90097) * (0.21875 + 0.12044 * k);
+    float2 v17 = float2(-0.12007, 0.15056);
+    float2 v18 = float2(-0.78183, 0.62349) * (0.21875 + 0.08015 * k);
+    float2 v19 = float2(-0.19600, 0.09439);
+    float2 v20 = float2(-0.97493, 0.22252) * (0.21875 + 0.12022 * k);
+    float2 v21 = float2(-0.19825, 0.00000);
+    float2 v22 = float2(-0.97493, -0.22252) * (0.21875 + 0.12921 * k);
+    float2 v23 = float2(-0.18591, -0.08953);
+    float2 v24 = float2(-0.78183, -0.62349) * (0.21875 + 0.11529 * k);
+    float2 v25 = float2(-0.13203, -0.16556);
+    float2 v26 = float2(-0.43388, -0.90097) * (0.21875 + 0.16413 * k);
+    float2 v27 = float2(-0.04325, -0.18951);
+    float d = dot(p - v0, p - v0);
+    float s = 1.0;
+    polyEdge(p, v0, v1, d, s);
+    polyEdge(p, v1, v2, d, s);
+    polyEdge(p, v2, v3, d, s);
+    polyEdge(p, v3, v4, d, s);
+    polyEdge(p, v4, v5, d, s);
+    polyEdge(p, v5, v6, d, s);
+    polyEdge(p, v6, v7, d, s);
+    polyEdge(p, v7, v8, d, s);
+    polyEdge(p, v8, v9, d, s);
+    polyEdge(p, v9, v10, d, s);
+    polyEdge(p, v10, v11, d, s);
+    polyEdge(p, v11, v12, d, s);
+    polyEdge(p, v12, v13, d, s);
+    polyEdge(p, v13, v14, d, s);
+    polyEdge(p, v14, v15, d, s);
+    polyEdge(p, v15, v16, d, s);
+    polyEdge(p, v16, v17, d, s);
+    polyEdge(p, v17, v18, d, s);
+    polyEdge(p, v18, v19, d, s);
+    polyEdge(p, v19, v20, d, s);
+    polyEdge(p, v20, v21, d, s);
+    polyEdge(p, v21, v22, d, s);
+    polyEdge(p, v22, v23, d, s);
+    polyEdge(p, v23, v24, d, s);
+    polyEdge(p, v24, v25, d, s);
+    polyEdge(p, v25, v26, d, s);
+    polyEdge(p, v26, v27, d, s);
+    polyEdge(p, v27, v0, d, s);
+    return s * sqrt(d);
+}
+
+float evalMode(float2 p, float m) {
+    if (m < 0.5) return sdfIdle(p);
+    if (m < 1.5) {
+        float a = 0.07 * sin(uTime * 0.9);
+        float c = cos(a);
+        float sn = sin(a);
+        float2 q = float2(c * p.x - sn * p.y, sn * p.x + c * p.y) / (1.0 + 0.035 * sin(uTime * 3.0));
+        return sdfSpiky(q, uSpike);
+    }
+    if (m < 2.5) return sdfQuestion(p);
+    if (m < 3.5) return sdfExclaim(p);
+    if (m < 4.5) return sdfTerminal(p);
+    return sdfCheckmark(p);
+}
+
+half4 main(float2 fragCoord) {
+    float2 p = (fragCoord - 0.5 * uResolution) / min(uResolution.x, uResolution.y);
+    float aa = 1.6 / min(uResolution.x, uResolution.y);
+    float d = mix(evalMode(p, uPrevMode), evalMode(p, uCurrMode), uMorph);
+
+    float3 cNight   = float3(0.102, 0.180, 0.200); // #1A2E33
+    float3 cCyan    = float3(0.169, 0.478, 0.533); // #2B7A88
+    float3 cOutline = float3(1.0, 1.0, 1.0);       // #FFFFFF
+
+    float mBody    = 1.0 - smoothstep(-aa, aa, d);
+    float mOutline = 1.0 - smoothstep(-aa, aa, d - uOutlineW);
+
+    float3 fg = mix(cOutline, cCyan, mBody);
+    float3 rgb = mix(cNight * uBgAlpha, fg, mOutline);
+    return half4(rgb, max(mOutline, uBgAlpha));
+}

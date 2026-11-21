@@ -69,4 +69,18 @@ class VabApplication : Application() {
         _buddyDnaFlow.value = nextDna
         AppIconManager.syncLauncherAlias(this, nextDna)
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (this::queueOrchestrator.isInitialized) {
+            queueOrchestrator.releaseRamIfQueueIdle()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (this::queueOrchestrator.isInitialized) {
+            queueOrchestrator.releaseRamIfQueueIdle()
+        }
+    }
 }

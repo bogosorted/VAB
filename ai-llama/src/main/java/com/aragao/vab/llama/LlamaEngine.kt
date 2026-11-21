@@ -6,6 +6,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
+internal interface PartialStreamCallback {
+    fun onPartialBytes(bytes: ByteArray)
+}
+
 internal object LlamaJni {
     init {
         System.loadLibrary("vab_llama")
@@ -19,9 +23,11 @@ internal object LlamaJni {
         grammar: String,
         maxTokens: Int,
         temperature: Float,
-        nThreads: Int
+        nThreads: Int,
+        streamCallback: PartialStreamCallback?
     ): String
 
+    external fun nativeRequestCancel()
     external fun nativeFreeModel(modelPtr: Long)
 }
 
@@ -32,6 +38,10 @@ class LlamaEngine {
 
     val isLoaded: Boolean
         get() = modelPtr != 0L
+
+    fun requestCancel() {
+        LlamaJni.nativeRequestCancel()
+    }
 
     suspend fun ensureLoaded(modelFile: File): Boolean = mutex.withLock {
         withContext(Dispatchers.IO) {
@@ -61,11 +71,20 @@ class LlamaEngine {
         userPrompt: String,
         gbnfGrammar: String,
         maxTokens: Int = 512,
-        temperature: Float = 0.15f
+        temperature: Float = 0.15f,
+        onPartialOutput: ((String) -> Unit)? = null
     ): String = mutex.withLock {
         withContext(Dispatchers.Default) {
             if (modelPtr == 0L) return@withContext ""
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val cb = onPartialOutput?.let { listener ->
+                object : PartialStreamCallback {
+                    override fun onPartialBytes(bytes: ByteArray) {
+                        val partial = String(bytes, Charsets.UTF_8)
+                        listener(partial)
+                    }
+                }
+            }
             LlamaJni.nativeGenerateConstrainedJson(
                 modelPtr = modelPtr,
                 systemPrompt = systemPrompt,
@@ -73,7 +92,8 @@ class LlamaEngine {
                 grammar = gbnfGrammar,
                 maxTokens = maxTokens,
                 temperature = temperature,
-                nThreads = threads
+                nThreads = threads,
+                streamCallback = cb
             ).trim()
         }
     }

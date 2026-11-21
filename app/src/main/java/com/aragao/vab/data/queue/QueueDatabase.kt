@@ -23,6 +23,7 @@ object QueueStatus {
     const val INVALID = "INVALID"
     const val UNDONE = "UNDONE"
     const val FAILED = "FAILED"
+    const val CANCELLED = "CANCELLED"
 }
 
 object QueueInputType {
@@ -72,8 +73,11 @@ interface QueueDao {
     @Update
     suspend fun update(item: QueueItemEntity)
 
-    @Query("DELETE FROM queue_items WHERE status IN ('APPLIED', 'INVALID', 'UNDONE', 'FAILED')")
+    @Query("DELETE FROM queue_items WHERE status IN ('APPLIED', 'INVALID', 'UNDONE', 'FAILED', 'CANCELLED')")
     suspend fun clearFinishedHistory()
+
+    @Query("UPDATE queue_items SET status = 'PENDING', errorMessage = NULL WHERE status IN ('DECIDING', 'TRANSCRIBING')")
+    suspend fun recoverInterruptedItems()
 }
 
 @Database(entities = [QueueItemEntity::class], version = 2, exportSchema = false)

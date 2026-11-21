@@ -54,11 +54,12 @@ object MarkdownParser {
                 val completed = taskMatch.groupValues[1].equals("x", ignoreCase = true)
                 var remainder = taskMatch.groupValues[2].trim()
 
-                val idMatch = idCommentRegex.find(remainder)
-                val id = idMatch?.groupValues?.get(1)
+                val idMatches = idCommentRegex.findAll(remainder).toList()
+                val lastIdMatch = idMatches.lastOrNull()
+                val id = lastIdMatch?.groupValues?.get(1)
                     ?: generateDeterministicId(remainder, autoCounter++)
-                if (idMatch != null) {
-                    remainder = remainder.removeRange(idMatch.range).trim()
+                if (idMatches.isNotEmpty()) {
+                    remainder = remainder.replace(idCommentRegex, " ").trim()
                 }
 
                 val dueMatch = dueEmojiRegex.find(remainder)
@@ -98,7 +99,7 @@ object MarkdownParser {
 
                 currentTicket = MutableTicketBuilder(
                     id = id,
-                    title = remainder.ifBlank { " Pendência sem título" }.trim(),
+                    title = sanitizeTicketTitle(remainder).ifBlank { "Pendência sem título" },
                     priority = priority,
                     completed = completed,
                     deadline = deadline,
@@ -152,7 +153,7 @@ object MarkdownParser {
         }
 
         board.sections.forEachIndexed { idx, section ->
-            sb.append("## ").appendLine(section.name.trim())
+            sb.append("## ").appendLine(sanitizeSectionName(section.name))
             sb.appendLine()
 
             section.freeformLines.forEach { line ->
@@ -165,9 +166,10 @@ object MarkdownParser {
             val orderedTickets = if (sortTickets) sortSectionTickets(section.tickets) else section.tickets
             for (ticket in orderedTickets) {
                 val check = if (ticket.completed) "x" else " "
+                val safeId = ticket.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "").ifEmpty { "t_0000" }
                 sb.append("- [").append(check).append("] **[")
                     .append(ticket.priority.name).append("]** ")
-                    .append(ticket.title.replace("\n", " ").trim())
+                    .append(sanitizeTicketTitle(ticket.title))
 
                 val cleanDeadline = ticket.deadline?.trim()?.takeIf { it.matches(Regex("""\d{4}-\d{2}-\d{2}""")) }
                 if (cleanDeadline != null) {
@@ -185,9 +187,9 @@ object MarkdownParser {
                     }
                     sb.append(" 🔔 -").append(tag)
                 }
-                sb.append(" <!-- id:").append(ticket.id).appendLine(" -->")
+                sb.append(" <!-- id:").append(safeId).appendLine(" -->")
 
-                val cleanNotes = ticket.notes.trim()
+                val cleanNotes = sanitizeNotes(ticket.notes)
                 if (cleanNotes.isNotEmpty()) {
                     cleanNotes.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { noteLine ->
                         sb.append("  > ").appendLine(noteLine)
@@ -209,6 +211,47 @@ object MarkdownParser {
                 .thenBy { it.priority.rank }
                 .thenBy { it.deadline ?: "9999-99-99" }
         )
+    }
+
+    /**
+     * Neutraliza injeção de comentários HTML (`<!-- id:... -->`), cabeçalhos Markdown (`## `),
+     * quebras de linha e falsas tags de prioridade/prazo dentro do título de um ticket (SPEC-07).
+     */
+    fun sanitizeTicketTitle(raw: String): String {
+        return raw
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("""[\r\n\t\x00-\x1F\x7F]+"""), " ")
+            .replace(Regex("""\*\*\[P[123]]\*\*"""), " ")
+            .replace(Regex("""📅\s*\d{4}-\d{2}-\d{2}"""), " ")
+            .replace(Regex("""⏰\s*\d{2}:\d{2}"""), " ")
+            .replace(Regex("""🔔\s*-?\d+\s*(?:m|min|h|d)"""), " ")
+            .replace(Regex("""^#+\s*"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+    }
+
+    fun sanitizeSectionName(raw: String): String {
+        return raw
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("""[\r\n\t\x00-\x1F\x7F#]+"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+            .ifEmpty { "Geral" }
+    }
+
+    fun sanitizeNotes(raw: String): String {
+        return raw
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lines()
+            .map { line ->
+                line.replace(Regex("""^#+\s*"""), "")
+                    .replace(Regex("""^-\s*\[[ xX]]\s*"""), "")
+                    .trim()
+            }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
     }
 
     private fun generateDeterministicId(seedText: String, index: Int): String {

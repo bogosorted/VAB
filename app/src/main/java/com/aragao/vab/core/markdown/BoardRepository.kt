@@ -136,6 +136,66 @@ class BoardRepository(
         saveBoard(current.copy(sections = updatedSections))
     }
 
+    suspend fun updateTicketInline(
+        ticketId: String,
+        newTitle: String,
+        newNotes: String,
+        newPriority: Priority? = null
+    ) {
+        val cleanTitle = MarkdownParser.sanitizeTicketTitle(newTitle).ifBlank { return }
+        val cleanNotes = newNotes.replace(Regex("[\r\n]+"), " ").trim()
+        val current = _board.value
+        val updatedSections = current.sections.map { sec ->
+            val updatedTickets = sec.tickets.map { t ->
+                if (t.id == ticketId) {
+                    t.copy(
+                        title = cleanTitle,
+                        notes = cleanNotes,
+                        priority = newPriority ?: t.priority
+                    )
+                } else {
+                    t
+                }
+            }
+            sec.copy(tickets = MarkdownParser.sortSectionTickets(updatedTickets))
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun createManualNote(sectionName: String, title: String, notes: String = "") {
+        val cleanTitle = MarkdownParser.sanitizeTicketTitle(title).ifBlank { return }
+        val cleanNotes = notes.replace(Regex("[\r\n]+"), " ").trim()
+        val current = _board.value
+        val existingIds = current.sections.flatMap { it.tickets }.map { it.id }.toSet()
+        var candidateId: String
+        do {
+            candidateId = "t_" + java.util.UUID.randomUUID().toString().replace("-", "").take(4)
+        } while (candidateId in existingIds)
+
+        val newTicket = Ticket(
+            id = candidateId,
+            title = cleanTitle,
+            priority = Priority.P2,
+            completed = false,
+            deadline = null,
+            time = null,
+            reminderHours = 0,
+            notes = cleanNotes
+        )
+        val updatedSections = if (current.sections.any { it.name.equals(sectionName, ignoreCase = true) }) {
+            current.sections.map { sec ->
+                if (sec.name.equals(sectionName, ignoreCase = true)) {
+                    sec.copy(tickets = MarkdownParser.sortSectionTickets(listOf(newTicket) + sec.tickets))
+                } else {
+                    sec
+                }
+            }
+        } else {
+            listOf(BoardSection(name = sectionName, tickets = listOf(newTicket))) + current.sections
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
     suspend fun updateTicketSchedule(ticketId: String, deadline: String?, time: String? = null, reminderHours: Int) {
         val cleanDeadline = deadline?.trim()?.takeIf { it.matches(Regex("""\d{4}-\d{2}-\d{2}""")) }
         val cleanTime = time?.trim()?.takeIf { it.matches(Regex("""([01]\d|2[0-3]):[0-5]\d""")) }

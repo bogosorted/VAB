@@ -75,6 +75,7 @@ enum class BuddyVisualState {
     IDLE_SLEEPY,
     IDLE_STRESSED_P1,
     LISTENING,
+    QUESTION,
     NOTING,
     ORGANIZING,
     THINKING,

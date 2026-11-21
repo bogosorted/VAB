@@ -16,13 +16,13 @@ WHISPER_SHA="ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 WHISPER_TARGET="$ASSETS_MODELS_DIR/whisper-default.bin"
 
 if [ "$USE_QWEN_1_5B" = "1" ]; then
-  QWEN_URL="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-  QWEN_SHA="6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"
-  QWEN_LABEL="Qwen2.5-1.5B-Instruct Q4_K_M (~1.1 GB)"
+  QWEN_URL="https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+  QWEN_SHA="b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+  QWEN_LABEL="Qwen3-1.7B Q4_K_M Thinking (~1.03 GiB)"
 else
-  QWEN_URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-  QWEN_SHA="74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
-  QWEN_LABEL="Qwen2.5-0.5B-Instruct Q4_K_M (~469 MB)"
+  QWEN_URL="https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+  QWEN_SHA="b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+  QWEN_LABEL="Qwen3-1.7B Q4_K_M Thinking (~1.03 GiB)"
 fi
 QWEN_TARGET="$ASSETS_MODELS_DIR/qwen-default.gguf"
 

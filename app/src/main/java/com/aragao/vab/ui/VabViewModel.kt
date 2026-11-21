@@ -8,11 +8,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aragao.vab.VabApplication
 import com.aragao.vab.core.ai.ModelRuntimeStatus
+import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyDna
 import com.aragao.vab.core.markdown.MarkdownBoard
+import com.aragao.vab.core.markdown.Priority
 import com.aragao.vab.core.markdown.SectionRuleConfig
 import com.aragao.vab.data.queue.QueueItemEntity
 import com.aragao.vab.data.settings.VabSettings
+import com.aragao.vab.overlay.AndroidNativeSpeechRecognizer
 import com.aragao.vab.overlay.FloatingBubbleService
 import com.aragao.vab.overlay.WavAudioRecorder
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,6 +33,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VabApplication
     private val inAppRecorder = WavAudioRecorder(application.applicationContext)
+    private val nativeSpeech = AndroidNativeSpeechRecognizer(application.applicationContext)
 
     val buddyDnaFlow: StateFlow<BuddyDna> = app.buddyDnaFlow
 
@@ -44,6 +49,8 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     val celebrationTimestampFlow: StateFlow<Long> = app.queueOrchestrator.lastCelebrationTimestamp
     val latestInvalidNoticeFlow = app.queueOrchestrator.latestInvalidNotice
+    val latestMemoryNoticeFlow: StateFlow<String?> = app.queueOrchestrator.latestMemoryNotice
+    val liveThinkingFlow: StateFlow<Pair<Long, String>?> = app.queueOrchestrator.liveThinking
 
     private val _isTypingInApp = MutableStateFlow(false)
     val isTypingInApp: StateFlow<Boolean> = _isTypingInApp.asStateFlow()
@@ -53,8 +60,19 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     val modelStatusFlow: StateFlow<ModelRuntimeStatus> = app.modelManager.runtimeStatus
 
-    val isRecordingInApp: StateFlow<Boolean> = inAppRecorder.isRecording
-    val inAppAmplitude: StateFlow<Float> = inAppRecorder.amplitude
+    val isRecordingInApp: StateFlow<Boolean> = combine(
+        inAppRecorder.isRecording,
+        nativeSpeech.isListening
+    ) { wavRec, nativeRec -> wavRec || nativeRec }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val inAppAmplitude: StateFlow<Float> = combine(
+        inAppRecorder.amplitude,
+        nativeSpeech.amplitude
+    ) { wavAmp, nativeAmp -> maxOf(wavAmp, nativeAmp) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0f)
+
+    val liveSpeechPreviewFlow: StateFlow<String> = nativeSpeech.livePartialTranscript
 
     private val _importingModel = MutableStateFlow(false)
     val importingModel: StateFlow<Boolean> = _importingModel.asStateFlow()
@@ -63,7 +81,8 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val s = app.settingsRepository.getSnapshot()
             app.updateBuddySeed(s.customBuddySeed)
-            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath)
+            AppIconManager.syncBrandLauncherIcon(app, s.darkBrandIcon)
+            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath, s.useNativeAndroidSpeech)
             if (s.floatingBubbleEnabled && Settings.canDrawOverlays(app)) {
                 FloatingBubbleService.start(app)
             }
@@ -88,7 +107,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshModels() {
         viewModelScope.launch {
             val s = app.settingsRepository.getSnapshot()
-            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath)
+            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath, s.useNativeAndroidSpeech)
         }
     }
 
@@ -107,6 +126,18 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTicketSchedule(ticketId: String, deadline: String?, time: String?, reminderHours: Int) {
         viewModelScope.launch {
             app.boardRepository.updateTicketSchedule(ticketId, deadline, time, reminderHours)
+        }
+    }
+
+    fun updateTicketInline(ticketId: String, title: String, notes: String, priority: Priority? = null) {
+        viewModelScope.launch {
+            app.boardRepository.updateTicketInline(ticketId, title, notes, priority)
+        }
+    }
+
+    fun createManualNote(sectionName: String, title: String, notes: String = "") {
+        viewModelScope.launch {
+            app.boardRepository.createManualNote(sectionName, title, notes)
         }
     }
 
@@ -134,18 +165,114 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         app.queueOrchestrator.dismissInvalidNotice()
     }
 
-    fun toggleInAppVoiceRecording(): Boolean {
-        return if (inAppRecorder.isRecording.value) {
+    fun dismissMemoryNotice() {
+        app.queueOrchestrator.dismissMemoryNotice()
+    }
+
+    fun setUseNativeAndroidSpeech(enabled: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.setUseNativeAndroidSpeech(enabled)
+            val s = app.settingsRepository.getSnapshot()
+            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath, enabled)
+        }
+    }
+
+    fun setFacePatternName(patternName: String) {
+        viewModelScope.launch {
+            app.settingsRepository.setFacePatternName(patternName)
+        }
+    }
+
+    fun setDarkBrandIcon(dark: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.setDarkBrandIcon(dark)
+            AppIconManager.syncBrandLauncherIcon(app, dark)
+        }
+    }
+
+    fun setDarkTheme(dark: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.setDarkTheme(dark)
+        }
+    }
+
+    fun removeBuddyMemory(fact: String) {
+        viewModelScope.launch {
+            val current = app.settingsRepository.getSnapshot().buddyMemories
+            app.settingsRepository.updateBuddyMemories(current.filterNot { it == fact })
+        }
+    }
+
+    fun clearBuddyMemories() {
+        viewModelScope.launch {
+            app.settingsRepository.updateBuddyMemories(emptyList())
+        }
+    }
+
+    private var voiceCancelledByUser: Boolean = false
+
+    fun setInAppVoiceHoldMode(holding: Boolean) {
+        nativeSpeech.setHoldToTalkActive(holding)
+    }
+
+    fun startInAppVoiceRecording(holdToTalk: Boolean = true): Boolean {
+        if (nativeSpeech.isListening.value || inAppRecorder.isRecording.value) return true
+        voiceCancelledByUser = false
+        val preferNative = settingsFlow.value.useNativeAndroidSpeech
+        if (preferNative && nativeSpeech.isAvailable()) {
+            val started = nativeSpeech.startListening(
+                onFinalTranscript = { spoken ->
+                    if (!voiceCancelledByUser) {
+                        app.queueOrchestrator.enqueueText(spoken)
+                    }
+                },
+                onError = {
+                    // Fallback automático para gravação WAV + Whisper caso voz nativa falhe (nunca após cancelamento)
+                    if (!voiceCancelledByUser) {
+                        inAppRecorder.startRecording()
+                    }
+                },
+                holdToTalk = holdToTalk
+            )
+            if (started) return true
+        }
+        return inAppRecorder.startRecording() != null
+    }
+
+    fun finishInAppVoiceRecording() {
+        if (nativeSpeech.isListening.value) {
+            nativeSpeech.stopListening()
+            return
+        }
+        if (inAppRecorder.isRecording.value) {
             viewModelScope.launch {
                 val wav = inAppRecorder.stopRecording()
-                if (wav != null) {
+                if (wav != null && !voiceCancelledByUser) {
                     app.queueOrchestrator.enqueueAudio(wav)
+                } else {
+                    wav?.delete()
                 }
             }
-            false
-        } else {
-            inAppRecorder.startRecording() != null
         }
+    }
+
+    fun cancelInAppVoiceRecording() {
+        voiceCancelledByUser = true
+        nativeSpeech.cancel()
+        if (inAppRecorder.isRecording.value) {
+            viewModelScope.launch {
+                val wav = inAppRecorder.stopRecording()
+                wav?.delete()
+            }
+        }
+    }
+
+    fun toggleInAppVoiceRecording(): Boolean {
+        if (nativeSpeech.isListening.value || inAppRecorder.isRecording.value) {
+            finishInAppVoiceRecording()
+            return false
+        }
+        return startInAppVoiceRecording(holdToTalk = false)
     }
 
     fun undoQueueItem(itemId: Long) {
@@ -154,6 +281,10 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reprocessQueueItem(itemId: Long) {
         app.queueOrchestrator.reprocessItem(itemId)
+    }
+
+    fun cancelQueueItem(itemId: Long) {
+        app.queueOrchestrator.cancelItem(itemId)
     }
 
     fun clearHistory() {
@@ -254,7 +385,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
                         app.settingsRepository.setCustomSlmModelPath(destFile.absolutePath)
                         app.modelManager.forceReleaseAllRam()
                         val s = app.settingsRepository.getSnapshot()
-                        app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath)
+                        app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath, s.useNativeAndroidSpeech)
                     }
                 }
             }
@@ -267,7 +398,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
             app.settingsRepository.setCustomSlmModelPath(null)
             app.modelManager.forceReleaseAllRam()
             val s = app.settingsRepository.getSnapshot()
-            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, null)
+            app.modelManager.refreshDetectedModels(s.customWhisperModelPath, null, s.useNativeAndroidSpeech)
         }
     }
 
@@ -287,7 +418,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
                         app.settingsRepository.setCustomWhisperModelPath(destFile.absolutePath)
                         app.modelManager.forceReleaseAllRam()
                         val s = app.settingsRepository.getSnapshot()
-                        app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath)
+                        app.modelManager.refreshDetectedModels(s.customWhisperModelPath, s.customSlmModelPath, s.useNativeAndroidSpeech)
                     }
                 }
             }
@@ -300,7 +431,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
             app.settingsRepository.setCustomWhisperModelPath(null)
             app.modelManager.forceReleaseAllRam()
             val s = app.settingsRepository.getSnapshot()
-            app.modelManager.refreshDetectedModels(null, s.customSlmModelPath)
+            app.modelManager.refreshDetectedModels(null, s.customSlmModelPath, s.useNativeAndroidSpeech)
         }
     }
 }

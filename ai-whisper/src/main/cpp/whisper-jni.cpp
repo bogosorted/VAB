@@ -49,18 +49,22 @@ Java_com_aragao_vab_whisper_WhisperJni_nativeTranscribe(
         return env->NewStringUTF("");
     }
 
-    const jsize n_samples = env->GetArrayLength(jPcmSamples);
-    if (n_samples <= 0) {
+    const jsize raw_samples = env->GetArrayLength(jPcmSamples);
+    if (raw_samples <= 0) {
         return env->NewStringUTF("");
     }
+    // Cap de segurança de 60s (960.000 amostras a 16kHz) para evitar OOM no Galaxy A54
+    const jsize n_samples = std::min(raw_samples, static_cast<jsize>(16000 * 60));
 
     std::vector<float> pcmf32(static_cast<size_t>(n_samples));
     env->GetFloatArrayRegion(jPcmSamples, 0, n_samples, pcmf32.data());
 
     const char *lang = env->GetStringUTFChars(jLanguage, nullptr);
 
-    whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-    wparams.n_threads = std::max(1, std::min(static_cast<int>(nThreads), 6));
+    // Campeão do Benchmark Galaxy A54 (SPEC-10): small-q8_0 + WHISPER_SAMPLING_GREEDY (100% word accuracy, 33% menor tempo e menor RAM)
+    whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    // Otimizado para os 4 núcleos Cortex-A78 de performance do Exynos 1380 (Galaxy A54)
+    wparams.n_threads = std::max(1, std::min(static_cast<int>(nThreads), 4));
     wparams.language = lang ? lang : "pt";
     wparams.translate = false;
     wparams.no_context = true;
@@ -77,7 +81,7 @@ Java_com_aragao_vab_whisper_WhisperJni_nativeTranscribe(
     wparams.entropy_thold = 2.4f;
     wparams.logprob_thold = -1.0f;
     wparams.no_speech_thold = 0.6f;
-    wparams.beam_search.beam_size = 5;
+    wparams.greedy.best_of = 1;
     wparams.initial_prompt = nullptr;
     wparams.carry_initial_prompt = false;
 

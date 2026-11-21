@@ -54,7 +54,7 @@ object GbnfGrammarBuilder {
         }
 
         return buildString {
-            appendLine("""root ::= "{" ws "\"reasoning\"" ws ":" ws reasoning-str ws "," ws decision-body ws "}" ws""")
+            appendLine("""root ::= "{" ws "\"reasoning\"" ws ":" ws reasoning-str ws "," ws "\"memory_update\"" ws ":" ws memory-val ws "," ws decision-body ws "}" ws""")
             appendLine("""decision-body ::= valid-body | invalid-body""")
             appendLine("""valid-body ::= "\"status\"" ws ":" ws "\"VALIDO\"" ws "," ws "\"invalid_reason\"" ws ":" ws "null" ws "," ws "\"operations\"" ws ":" ws "[" ws op-list ws "]" """)
             appendLine("""invalid-body ::= "\"status\"" ws ":" ws "\"INVALIDO\"" ws "," ws "\"invalid_reason\"" ws ":" ws reason-str ws "," ws "\"operations\"" ws ":" ws "[]" """)
@@ -74,25 +74,27 @@ object GbnfGrammarBuilder {
             appendLine("""deadline-val ::= "null" | ("\"20" [2-9] [0-9] "-" ("0" [1-9] | "1" [0-2]) "-" ("0" [1-9] | [1-2] [0-9] | "3" [0-1]) "\"")""")
             appendLine("""time-val ::= "null" | ("\"" ([0-1] [0-9] | "2" [0-3]) ":" [0-5] [0-9] "\"")""")
             appendLine("""reminder-val ::= "0" | "15" | "30" | "60" | "1440"""")
-            appendLine("""reasoning-str ::= "\"" safe-char{10,220} "\"" """)
-            appendLine("""reason-str ::= "\"" safe-char{8,140} "\"" """)
-            appendLine("""title-str ::= "\"" safe-char{2,110} "\"" """)
-            appendLine("""note-str ::= "\"" safe-char{0,220} "\"" """)
-            appendLine("""safe-char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})""")
-            appendLine("""ws ::= | " " | "\n" [ \t]{0,8}""")
+            appendLine("""memory-val ::= "null" | ("\"" safe-char{8,140} "\"")""")
+            appendLine("""reasoning-str ::= "\"" safe-char{20,680} "\"" """)
+            appendLine("""reason-str ::= "\"" safe-char{8,160} "\"" """)
+            appendLine("""title-str ::= "\"" safe-char{2,80} "\"" """)
+            appendLine("""note-str ::= "\"" safe-char{0,240} "\"" """)
+            appendLine("""safe-char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\] | "u" [0-9a-fA-F]{4})""")
+            appendLine("""ws ::= | " """")
         }
     }
 
     internal fun escapeGbnfLiteral(text: String): String {
         val sb = StringBuilder()
         for (ch in text) {
-            when (ch) {
-                '\\' -> sb.append("\\\\\\\\")
-                '"' -> sb.append("\\\\\\\"")
-                '\n', '\r', '\t' -> sb.append(' ')
+            when {
+                ch == '\\' -> sb.append("\\\\\\\\")
+                ch == '"' -> sb.append("\\\\\\\"")
+                ch == '\n' || ch == '\r' || ch == '\t' -> sb.append(' ')
+                ch.code in 0x00..0x1F || ch.code == 0x7F -> sb.append(' ')
                 else -> sb.append(ch)
             }
         }
-        return sb.toString()
+        return sb.toString().trim()
     }
 }

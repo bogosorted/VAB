@@ -18,7 +18,7 @@ android {
         versionName = "1.0.0-mvp"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
@@ -37,6 +37,8 @@ android {
 
     androidResources {
         noCompress += listOf("gguf", "bin")
+        // Completo (demoBundled) empacota o Qwen 2.5 1.5B e usa Google SpeechRecognizer nativo por padrão (sem Whisper 253MB)
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!*whisper-default.bin"
     }
 
     buildFeatures {

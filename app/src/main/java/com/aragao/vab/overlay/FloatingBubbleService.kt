@@ -10,13 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -37,17 +35,24 @@ import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.aragao.vab.MainActivity
+import com.aragao.vab.R
 import com.aragao.vab.VabApplication
-import com.aragao.vab.core.buddy.BuddyDna
-import com.aragao.vab.core.buddy.BuddyGenerator
 import com.aragao.vab.core.buddy.BuddyVisualState
+import com.aragao.vab.core.buddy.FacePattern
+import com.aragao.vab.core.buddy.MonoBuddyEngine
+import com.aragao.vab.core.buddy.MonoShapeMode
+import com.aragao.vab.core.markdown.ReminderScheduleEvaluator
+import com.aragao.vab.data.queue.QueueItemEntity
+import com.aragao.vab.data.queue.QueueStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -70,14 +75,12 @@ class FloatingBubbleService : LifecycleService() {
         private const val INVALID_NOTIFICATION_ID = 1002
         private const val ORGANIZED_NOTIFICATION_ID = 1003
         private const val REMINDER_NOTIFICATION_ID = 1004
-        private const val EDGE_TUCK_FRACTION = 0.22f // 22% recolhido dentro da borda (stealth)
-        private const val STEALTH_ALPHA = 0.46f
+        private const val STEALTH_ALPHA = 0.56f
 
         private val COOL_TITLES = listOf(
-            "Tudo organizado no fichário, chefe! ✍️",
-            "Tá na mão, chefe! Já anotei na aba certa.",
-            "Prontinho! Seu Buddy já deixou tudo no esquema.",
-            "Anotado e guardado no fichário! 🚀"
+            "Tudo organizado no fichário.",
+            "Anotado e salvo na aba certa.",
+            "Prontinho! Seu VAB já guardou no .md."
         )
 
         fun start(context: Context) {
@@ -93,26 +96,39 @@ class FloatingBubbleService : LifecycleService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var recorder: WavAudioRecorder
+    private lateinit var nativeSpeech: AndroidNativeSpeechRecognizer
 
     private var bubbleView: BuddyBubbleOverlayView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var actionPillView: View? = null
     private var actionPillParams: WindowManager.LayoutParams? = null
     private var quickInputCardView: View? = null
+    private var listOverlayCardView: View? = null
+    private var listOverlayContainer: LinearLayout? = null
+    private var cancelZoneView: TextView? = null
+    private var cancelZoneParams: WindowManager.LayoutParams? = null
 
     private var dockedOnRight: Boolean = true
     private var isActionMenuOpen: Boolean = false
     private var isTypingOverlayOpen: Boolean = false
+    private var isListOverlayOpen: Boolean = false
+    private var isHoveringCancelZone: Boolean = false
+    private var activeQueueItemsSnapshot: List<QueueItemEntity> = emptyList()
+    private var activeJobCount: Int = 0
+    private var liveThinkingSnapshot: Pair<Long, String>? = null
     private var recordingStartMs: Long = 0L
     private var edgeAnimator: ValueAnimator? = null
 
     private var animationLoopJob: Job? = null
     private var celebrationUntilMs: Long = 0L
+    private var questionUntilMs: Long = 0L
+    private var activeFacePattern: FacePattern = FacePattern.BLINK_CYCLE
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         recorder = WavAudioRecorder(applicationContext)
+        nativeSpeech = AndroidNativeSpeechRecognizer(applicationContext)
 
         startForegroundSafely()
 
@@ -122,8 +138,18 @@ class FloatingBubbleService : LifecycleService() {
         }
 
         attachBubbleOverlay()
+        observeSettings()
         startBuddyAnimationLoop()
         observeInvalidInputs()
+    }
+
+    private fun observeSettings() {
+        val app = application as VabApplication
+        lifecycleScope.launch {
+            app.settingsRepository.settingsFlow.collect { s ->
+                activeFacePattern = FacePattern.fromName(s.facePatternName)
+            }
+        }
     }
 
     private fun startForegroundSafely() {
@@ -140,10 +166,10 @@ class FloatingBubbleService : LifecycleService() {
         nm.createNotificationChannel(
             NotificationChannel(
                 ALERT_CHANNEL_ID,
-                "Avisos do Buddy (VAB)",
+                "Avisos do VAB",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Avise quando uma fala/texto não tiver tarefa identificável."
+                description = "Notificações e alertas de prazo do fichário."
             }
         )
 
@@ -155,8 +181,8 @@ class FloatingBubbleService : LifecycleService() {
         )
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Seu Buddy está por perto")
-            .setContentText("Toque abre o menu • Segure para gravar voz direto")
+            .setContentTitle("VAB por perto")
+            .setContentText("Toque abre o menu • Segure para gravar voz")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -182,10 +208,11 @@ class FloatingBubbleService : LifecycleService() {
         val app = application as VabApplication
         lifecycleScope.launch {
             app.queueOrchestrator.invalidEvents.collect { notice ->
+                questionUntilMs = System.currentTimeMillis() + 3600L
                 vibrateShort(65L)
                 Toast.makeText(
                     this@FloatingBubbleService,
-                    "Buddy pulou: ${notice.reason}",
+                    "VAB pulou: ${notice.reason}",
                     Toast.LENGTH_LONG
                 ).show()
 
@@ -196,18 +223,23 @@ class FloatingBubbleService : LifecycleService() {
                     Intent(this@FloatingBubbleService, MainActivity::class.java),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
-                val alert = NotificationCompat.Builder(this@FloatingBubbleService, ALERT_CHANNEL_ID)
-                    .setContentTitle("Hmm, o Buddy não achou tarefa nisso")
+                val alert = NotificationCompat.Builder(this@FloatingBubbleService, CHANNEL_ID)
+                    .setContentTitle("Nenhuma tarefa encontrada")
                     .setContentText(notice.reason)
                     .setStyle(NotificationCompat.BigTextStyle().bigText("\"${notice.inputText}\"\n${notice.reason}"))
                     .setSmallIcon(android.R.drawable.ic_dialog_alert)
                     .setContentIntent(openIntent)
+                    .setSilent(true)
                     .setAutoCancel(true)
                     .build()
                 nm.notify(INVALID_NOTIFICATION_ID, alert)
             }
         }
     }
+
+    private fun currentScreenWidth(): Int = resources.displayMetrics.widthPixels
+
+    private fun currentScreenHeight(): Int = resources.displayMetrics.heightPixels
 
     private fun statusBarHeightPx(): Int {
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -219,56 +251,120 @@ class FloatingBubbleService : LifecycleService() {
         return if (resId > 0) resources.getDimensionPixelSize(resId) else dpToPx(42)
     }
 
-    private fun safeMinY(): Int = statusBarHeightPx() + dpToPx(64)
+    private fun safeMinY(): Int = OverlayBoundsCalculator.safeMinY(statusBarHeightPx(), dpToPx(36))
 
-    private fun safeMaxY(sizePx: Int): Int {
-        val screenH = resources.displayMetrics.heightPixels
-        val min = safeMinY()
-        return (screenH - navigationBarHeightPx() - sizePx - dpToPx(24)).coerceAtLeast(min + dpToPx(20))
-    }
+    private fun safeMaxY(sizePx: Int): Int = OverlayBoundsCalculator.safeMaxY(
+        screenHeightPx = currentScreenHeight(),
+        statusBarHeightPx = statusBarHeightPx(),
+        navBarHeightPx = navigationBarHeightPx(),
+        viewHeightPx = sizePx,
+        topMarginPx = dpToPx(36),
+        bottomMarginPx = dpToPx(20)
+    )
 
-    private fun targetStealthX(sizePx: Int, onRight: Boolean): Int {
-        val screenW = resources.displayMetrics.widthPixels
-        val tucked = (sizePx * EDGE_TUCK_FRACTION).toInt()
-        return if (onRight) screenW - sizePx + tucked else -tucked
-    }
+    private fun targetStealthX(sizePx: Int, onRight: Boolean): Int =
+        OverlayBoundsCalculator.targetStealthX(currentScreenWidth(), sizePx, onRight)
 
-    private fun targetExpandedX(sizePx: Int, onRight: Boolean): Int {
-        val screenW = resources.displayMetrics.widthPixels
-        val margin = dpToPx(12)
-        return if (onRight) screenW - sizePx - margin else margin
+    private fun targetExpandedX(sizePx: Int, onRight: Boolean): Int =
+        OverlayBoundsCalculator.targetExpandedX(currentScreenWidth(), sizePx, dpToPx(12), onRight)
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val lp = bubbleParams ?: return
+        val view = bubbleView ?: return
+        val sizePx = lp.width
+        edgeAnimator?.cancel()
+        lp.y = OverlayBoundsCalculator.clampY(
+            y = lp.y,
+            screenHeightPx = currentScreenHeight(),
+            statusBarHeightPx = statusBarHeightPx(),
+            navBarHeightPx = navigationBarHeightPx(),
+            viewHeightPx = sizePx,
+            topMarginPx = dpToPx(36),
+            bottomMarginPx = dpToPx(20)
+        )
+        val activeNow = isActionMenuOpen || recorder.isRecording.value || nativeSpeech.isListening.value || isTypingOverlayOpen || isListOverlayOpen
+        lp.x = if (activeNow) {
+            targetExpandedX(sizePx, dockedOnRight)
+        } else {
+            targetStealthX(sizePx, dockedOnRight)
+        }
+        runCatching { windowManager.updateViewLayout(view, lp) }
+        if (isActionMenuOpen) {
+            showActionPill()
+        }
+        if (recorder.isRecording.value || nativeSpeech.isListening.value) {
+            showCancelDropZone()
+        }
     }
 
     private fun attachBubbleOverlay() {
         val app = application as VabApplication
-        val sizePx = dpToPx(68)
-        val screenW = resources.displayMetrics.widthPixels
+        val sizePx = dpToPx(78)
 
         val view = BuddyBubbleOverlayView(
             context = this,
-            dna = app.buddyDna,
             onSingleTap = { handleBuddySingleTap() },
             onLongPress = { handleBuddyLongPressToRecord() },
             onDragStart = {
                 dismissActionPill(returnToStealth = false)
                 edgeAnimator?.cancel()
                 bubbleView?.animate()?.alpha(1.0f)?.setDuration(100L)?.start()
+                if (recorder.isRecording.value || nativeSpeech.isListening.value) {
+                    showCancelDropZone()
+                }
             },
             onDragDelta = { dx, dy ->
                 val lp = bubbleParams ?: return@BuddyBubbleOverlayView
-                val minX = -(sizePx * 0.15f).toInt()
-                val maxX = screenW - sizePx + (sizePx * 0.15f).toInt()
-                lp.x = (lp.x + dx).coerceIn(minX, maxX)
-                lp.y = (lp.y + dy).coerceIn(safeMinY(), safeMaxY(sizePx))
+                lp.x = OverlayBoundsCalculator.clampDragX(lp.x + dx, currentScreenWidth(), sizePx)
+                lp.y = OverlayBoundsCalculator.clampY(
+                    y = lp.y + dy,
+                    screenHeightPx = currentScreenHeight(),
+                    statusBarHeightPx = statusBarHeightPx(),
+                    navBarHeightPx = navigationBarHeightPx(),
+                    viewHeightPx = sizePx,
+                    topMarginPx = dpToPx(36),
+                    bottomMarginPx = dpToPx(20)
+                )
                 bubbleView?.onDragVelocity(dx.toFloat(), dy.toFloat())
                 runCatching { windowManager.updateViewLayout(bubbleView, lp) }
+
+                if (recorder.isRecording.value || nativeSpeech.isListening.value) {
+                    val cx = lp.x + sizePx / 2
+                    val cy = lp.y + sizePx / 2
+                    val centerX = currentScreenWidth() / 2
+                    val zoneTopY = currentScreenHeight() - navigationBarHeightPx() - dpToPx(135)
+                    val hoveringNow = abs(cx - centerX) < dpToPx(110) && cy >= zoneTopY
+                    if (hoveringNow != isHoveringCancelZone) {
+                        isHoveringCancelZone = hoveringNow
+                        if (hoveringNow) vibrateShort(30L)
+                        updateCancelZoneVisual(hoveringNow)
+                    }
+                }
             },
             onDragEnd = {
                 val lp = bubbleParams ?: return@BuddyBubbleOverlayView
-                dockedOnRight = (lp.x + sizePx / 2) >= (screenW / 2)
-                lp.y = lp.y.coerceIn(safeMinY(), safeMaxY(sizePx))
+                if ((recorder.isRecording.value || nativeSpeech.isListening.value) && isHoveringCancelZone) {
+                    isHoveringCancelZone = false
+                    cancelRecording(showToast = true)
+                    dockedOnRight = OverlayBoundsCalculator.isDockedOnRight(lp.x, currentScreenWidth(), sizePx)
+                    updateBuddyDockPosition(active = false, withSnapDeformation = true)
+                    return@BuddyBubbleOverlayView
+                }
+
+                isHoveringCancelZone = false
+                dockedOnRight = OverlayBoundsCalculator.isDockedOnRight(lp.x, currentScreenWidth(), sizePx)
+                lp.y = OverlayBoundsCalculator.clampY(
+                    y = lp.y,
+                    screenHeightPx = currentScreenHeight(),
+                    statusBarHeightPx = statusBarHeightPx(),
+                    navBarHeightPx = navigationBarHeightPx(),
+                    viewHeightPx = sizePx,
+                    topMarginPx = dpToPx(36),
+                    bottomMarginPx = dpToPx(20)
+                )
                 updateBuddyDockPosition(
-                    active = isActionMenuOpen || recorder.isRecording.value || isTypingOverlayOpen,
+                    active = isActionMenuOpen || recorder.isRecording.value || nativeSpeech.isListening.value || isTypingOverlayOpen || isListOverlayOpen,
                     withSnapDeformation = true
                 )
             }
@@ -303,12 +399,6 @@ class FloatingBubbleService : LifecycleService() {
             }
         }
 
-        lifecycleScope.launch {
-            app.buddyDnaFlow.collect { newDna ->
-                bubbleView?.setDna(newDna)
-            }
-        }
-
         startPeriodicReminderCheck()
     }
 
@@ -320,11 +410,12 @@ class FloatingBubbleService : LifecycleService() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("Toque para conferir como o Buddy pensou e organizou.")
+            .setContentText("Toque para abrir o fichário.")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentIntent(openIntent)
+            .setSilent(true)
             .setAutoCancel(true)
             .build()
         nm.notify(ORGANIZED_NOTIFICATION_ID, notif)
@@ -335,59 +426,40 @@ class FloatingBubbleService : LifecycleService() {
         val notifiedTicketSchedules = mutableSetOf<String>()
         lifecycleScope.launch {
             while (isActive) {
-                delay(45_000L) // verifica a cada 45s para disparar no minuto certo antes do evento
                 val nowMs = System.currentTimeMillis()
                 val zone = ZoneId.systemDefault()
                 val today = LocalDate.now()
                 val openTickets = app.boardRepository.board.value.openTicketsWithSection()
+                val triggers = ReminderScheduleEvaluator.evaluateDueReminders(
+                    openTickets = openTickets,
+                    nowMs = nowMs,
+                    today = today,
+                    zone = zone,
+                    alreadyNotifiedKeys = notifiedTicketSchedules
+                )
 
-                for ((secName, ticket) in openTickets) {
-                    // Se não houver notificação configurada (0) ou não tiver data/hora, não notifica
-                    if (ticket.reminderHours <= 0) continue
-                    if (ticket.deadline == null && ticket.time == null) continue
-
-                    val eventDate = ticket.deadline?.let {
-                        runCatching { LocalDate.parse(it) }.getOrNull()
-                    } ?: today
-                    val eventTime = ticket.time?.let {
-                        runCatching { LocalTime.parse(it) }.getOrNull()
-                    } ?: LocalTime.of(9, 0)
-
-                    val eventEpochMs = LocalDateTime.of(eventDate, eventTime)
-                        .atZone(zone)
-                        .toInstant()
-                        .toEpochMilli()
-
-                    val leadMs = ticket.reminderHours * 60_000L
-                    val triggerEpochMs = eventEpochMs - leadMs
-                    val scheduleKey = "${ticket.id}_${ticket.deadline}_${ticket.time}_${ticket.reminderHours}"
-
-                    // Notifica UMA vez dentro da janela [triggerEpochMs .. eventEpochMs] (ex: 30min antes) e NUNCA depois que o horário já passou!
-                    if (nowMs in triggerEpochMs..eventEpochMs && scheduleKey !in notifiedTicketSchedules) {
-                        notifiedTicketSchedules.add(scheduleKey)
-                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                        val openIntent = PendingIntent.getActivity(
-                            this@FloatingBubbleService,
-                            3,
-                            Intent(this@FloatingBubbleService, MainActivity::class.java),
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                        )
-                        val leadLabel = when {
-                            ticket.reminderHours % 1440 == 0 -> "em ${ticket.reminderHours / 1440} dia(s)"
-                            ticket.reminderHours % 60 == 0 -> "em ${ticket.reminderHours / 60}h"
-                            else -> "em ${ticket.reminderHours} min"
-                        }
-                        val timeLabel = ticket.time?.let { " às $it" }.orEmpty()
+                if (triggers.isNotEmpty()) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val openIntent = PendingIntent.getActivity(
+                        this@FloatingBubbleService,
+                        3,
+                        Intent(this@FloatingBubbleService, MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    for (trig in triggers) {
+                        notifiedTicketSchedules.add(trig.scheduleKey)
                         val notif = NotificationCompat.Builder(this@FloatingBubbleService, ALERT_CHANNEL_ID)
-                            .setContentTitle("Chefe, $leadLabel: ${ticket.title} ⏰")
-                            .setContentText("Aba $secName • [${ticket.priority.name}]${ticket.deadline?.let { " 📅 $it" }.orEmpty()}$timeLabel")
+                            .setContentTitle(trig.title)
+                            .setContentText(trig.body)
                             .setSmallIcon(android.R.drawable.ic_popup_reminder)
                             .setContentIntent(openIntent)
                             .setAutoCancel(true)
                             .build()
-                        nm.notify(REMINDER_NOTIFICATION_ID + (ticket.id.hashCode() and 0x7FF), notif)
+                        val notifId = REMINDER_NOTIFICATION_ID + (((trig.scheduleKey.hashCode() + trig.notificationIdSalt) and 0x7FF))
+                        nm.notify(notifId, notif)
                     }
                 }
+                delay(15_000L)
             }
         }
     }
@@ -419,7 +491,6 @@ class FloatingBubbleService : LifecycleService() {
                 prevX = curX
                 lp.x = curX
                 if (withSnapDeformation && travelDist > dpToPx(24)) {
-                    // Estica horizontalmente durante o voo de um lado para o outro
                     val flightStretch = sin(frac * Math.PI).toFloat() * (travelDist / resources.displayMetrics.widthPixels).coerceIn(0.08f, 0.34f)
                     view.setSquashStretch(
                         sx = 1f + flightStretch,
@@ -429,7 +500,6 @@ class FloatingBubbleService : LifecycleService() {
                 }
                 runCatching { windowManager.updateViewLayout(view, lp) }
                 if (frac >= 1f && withSnapDeformation) {
-                    // Ao bater na borda, faz o squash & stretch elástico ("gelatina")
                     val impactStrength = (travelDist / resources.displayMetrics.widthPixels).coerceIn(0.14f, 0.32f)
                     view.triggerWallImpactSquash(impactStrength)
                 }
@@ -445,49 +515,88 @@ class FloatingBubbleService : LifecycleService() {
             var tick = 0
             var activeQueueCount = 0
             var wasActive = false
+            var lastMode = MonoShapeMode.OCTAGON
+            var faceIdx = 0
+            var lastFaceStepMs = System.currentTimeMillis()
+            val shuffleHistory = mutableListOf<Int>()
 
             launch {
                 app.queueOrchestrator.activeCountFlow.collect { count ->
                     activeQueueCount = count
+                    activeJobCount = count
+                    if (isActionMenuOpen && !recorder.isRecording.value && !nativeSpeech.isListening.value) {
+                        showActionPill()
+                    }
+                    if (isListOverlayOpen) {
+                        populateFloatingListContents()
+                    }
                 }
             }
 
-            // Ciclo idle bem calmo: maior parte do tempo em IDLE_CHILL
-            val idleCycle = listOf(
-                BuddyVisualState.IDLE_CHILL,
-                BuddyVisualState.IDLE_CHILL,
-                BuddyVisualState.IDLE_CHILL,
-                BuddyVisualState.IDLE_CURIOUS,
-                BuddyVisualState.IDLE_CHILL,
-                BuddyVisualState.IDLE_SLEEPY
-            )
+            launch {
+                app.queueOrchestrator.allItemsFlow.collect { items ->
+                    activeQueueItemsSnapshot = items
+                    if (isListOverlayOpen) {
+                        populateFloatingListContents()
+                    }
+                }
+            }
+
+            launch {
+                app.queueOrchestrator.liveThinking.collect { thinking ->
+                    liveThinkingSnapshot = thinking
+                    if (isListOverlayOpen) {
+                        populateFloatingListContents()
+                    }
+                }
+            }
 
             while (isActive) {
-                val isRec = recorder.isRecording.value
-                val amp = recorder.amplitude.value
+                val isRec = recorder.isRecording.value || nativeSpeech.isListening.value
+                val amp = maxOf(recorder.amplitude.value, nativeSpeech.amplitude.value)
                 val now = System.currentTimeMillis()
                 val urgentP1 = app.boardRepository.board.value.hasUrgentDueOrOverdueP1(
                     LocalDate.now().toString()
                 )
 
-                val isActiveNow = isRec || isActionMenuOpen || isTypingOverlayOpen || activeQueueCount > 0 || now < celebrationUntilMs
+                val isActiveNow = isRec || isActionMenuOpen || isTypingOverlayOpen || isListOverlayOpen || activeQueueCount > 0 || now < celebrationUntilMs || now < questionUntilMs
                 if (isActiveNow != wasActive) {
                     wasActive = isActiveNow
                     updateBuddyDockPosition(active = isActiveNow)
+                    if (!isRec) dismissCancelDropZone()
                 }
 
                 val visualState = when {
                     isRec -> BuddyVisualState.LISTENING
                     isTypingOverlayOpen -> BuddyVisualState.NOTING
                     now < celebrationUntilMs -> BuddyVisualState.CELEBRATING
-                    activeQueueCount > 0 -> BuddyVisualState.ORGANIZING
+                    now < questionUntilMs -> BuddyVisualState.QUESTION
+                    activeQueueCount > 0 -> BuddyVisualState.THINKING
                     urgentP1 -> BuddyVisualState.IDLE_STRESSED_P1
-                    else -> idleCycle[(tick / 18) % idleCycle.size]
+                    else -> BuddyVisualState.IDLE_CHILL
                 }
 
+                val mode = MonoBuddyEngine.visualStateToMode(visualState)
+                if (mode != lastMode) {
+                    lastMode = mode
+                    faceIdx = MonoBuddyEngine.firstIndexForMode(mode)
+                    lastFaceStepMs = now
+                } else {
+                    val stepInterval = if (activeFacePattern == FacePattern.ACOUSTIC) 850L else 1800L
+                    if (now - lastFaceStepMs >= stepInterval) {
+                        lastFaceStepMs = now
+                        faceIdx = MonoBuddyEngine.stepFaceIndex(faceIdx, activeFacePattern, mode, shuffleHistory)
+                    }
+                }
+
+                val blinking = activeFacePattern == FacePattern.BLINK_CYCLE &&
+                    mode == MonoShapeMode.OCTAGON &&
+                    (tick % 14 == 0)
+
                 bubbleView?.updateFrame(
-                    state = visualState,
-                    tick = tick++,
+                    mode = mode,
+                    faceIndex = faceIdx,
+                    isBlinking = blinking,
                     amplitude = amp,
                     queueBadgeCount = activeQueueCount,
                     stealthMode = !isActiveNow
@@ -497,8 +606,8 @@ class FloatingBubbleService : LifecycleService() {
                     updateRecordingPillTimer()
                 }
 
-                // Animação rápida quando falando/anotando/organizando, e bem lenta/calma em idle
-                delay(if (isRec || isTypingOverlayOpen || activeQueueCount > 0) 130L else 680L)
+                tick++
+                delay(if (isRec || isTypingOverlayOpen || activeQueueCount > 0) 95L else 420L)
             }
         }
     }
@@ -507,8 +616,13 @@ class FloatingBubbleService : LifecycleService() {
         bubbleView?.triggerJiggle()
         vibrateShort(28L)
 
-        if (recorder.isRecording.value) {
+        if (recorder.isRecording.value || nativeSpeech.isListening.value) {
             stopRecordingAndEnqueue()
+            return
+        }
+
+        if (isListOverlayOpen) {
+            dismissFloatingListOverlay()
             return
         }
 
@@ -521,7 +635,7 @@ class FloatingBubbleService : LifecycleService() {
 
     private fun handleBuddyLongPressToRecord() {
         bubbleView?.triggerJiggle()
-        if (recorder.isRecording.value) {
+        if (recorder.isRecording.value || nativeSpeech.isListening.value) {
             stopRecordingAndEnqueue()
         } else {
             startVoiceFromMenu()
@@ -546,45 +660,129 @@ class FloatingBubbleService : LifecycleService() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FAF8F5"))
-                cornerRadius = dpToPx(22).toFloat()
-                setStroke(dpToPx(1), Color.parseColor("#E2E0D8"))
+                setColor(Color.parseColor("#0A0D10"))
+                cornerRadius = dpToPx(10).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#E07A4B"))
             }
-            elevation = dpToPx(6).toFloat()
+            elevation = dpToPx(4).toFloat()
         }
 
-        if (recorder.isRecording.value) {
-            val sendRecBtn = createPillButton("● 0:00 Enviar", "#C96442", "#FFFFFF") {
+        when (OverlayBoundsCalculator.resolvePillMode(recorder.isRecording.value || nativeSpeech.isListening.value, activeJobCount)) {
+            OverlayPillMode.RECORDING -> {
+            val sendRecBtn = createPillButton("0:00  Enviar", "#174550", "#FFFFFF", "#E07A4B") {
                 stopRecordingAndEnqueue()
             }
             sendRecBtn.tag = "REC_TIMER"
-            val cancelRecBtn = createPillButton("✕", "#EFEDE7", "#5E6C84") {
-                cancelRecording()
+            val cancelHint = TextView(this).apply {
+                text = "← Cancelar"
+                setTextColor(Color.parseColor("#E06553"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#331816"))
+                    cornerRadius = dpToPx(8).toFloat()
+                    setStroke(dpToPx(1), Color.parseColor("#E06553"))
+                }
+                setOnClickListener { cancelRecording(showToast = true) }
             }
-            pill.addView(sendRecBtn)
+            // Gesto horizontal estilo WhatsApp: deslizar a barra de áudio para a esquerda cancela
+            var startX = 0f
+            pill.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = ev.rawX
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - startX
+                        if (dx < 0) v.translationX = dx.coerceAtLeast(-dpToPx(90).toFloat())
+                        if (dx < -dpToPx(65)) {
+                            cancelRecording(showToast = true)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.translationX = 0f
+                        false
+                    }
+                    else -> false
+                }
+            }
+            pill.addView(cancelHint)
             pill.addView(spacerView(6))
-            pill.addView(cancelRecBtn)
-        } else {
-            val micBtn = createPillButton("🎤 Falar", "#C96442", "#FFFFFF") {
+            pill.addView(sendRecBtn)
+            }
+            OverlayPillMode.ACTIVE_JOB -> {
+            val app = application as VabApplication
+            pill.orientation = LinearLayout.VERTICAL
+            val topActions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val micBtn = createPillButton("+ Falar", "#174550", "#FFFFFF", "#E07A4B") {
                 startVoiceFromMenu()
             }
-            val textBtn = createPillButton("✍️ Escrever", "#E9F2FF", "#0052CC") {
+            val textBtn = createPillButton("+ Digitar", "#E07A4B", "#FFFFFF", null) {
                 dismissActionPill(returnToStealth = false)
                 showQuickTextOverlay()
             }
-            val appBtn = createPillButton("↗ App", "#EFEDE7", "#1F1E1D") {
-                openMainAppFromOverlay()
+            val listBtn = createPillButton("Lista ($activeJobCount)", "#1A2026", "#F2F0EA", "#6BBEC9") {
+                dismissActionPill(returnToStealth = false)
+                showFloatingListOverlay()
             }
-            val closeBtn = createPillButton("✕", "#EFEDE7", "#5E6C84") {
+            topActions.addView(micBtn)
+            topActions.addView(spacerView(5))
+            topActions.addView(textBtn)
+            topActions.addView(spacerView(5))
+            topActions.addView(listBtn)
+
+            val bottomActions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dpToPx(6), 0, 0)
+            }
+            val cancelJobBtn = createPillButton("Cancelar organização", "#331816", "#F29D74", "#E07A4B") {
+                vibrateShort(45L)
+                app.queueOrchestrator.cancelActiveOrNextJob()
+                dismissActionPill(returnToStealth = true)
+                Toast.makeText(this, "Cancelando organização...", Toast.LENGTH_SHORT).show()
+            }
+            val closeBtn = createPillButton("✕", "#12161B", "#96A0AA", "#252D36") {
+                dismissActionPill(returnToStealth = true)
+            }
+            bottomActions.addView(cancelJobBtn)
+            bottomActions.addView(spacerView(5))
+            bottomActions.addView(closeBtn)
+
+            pill.addView(topActions)
+            pill.addView(bottomActions)
+            }
+            OverlayPillMode.IDLE -> {
+            val micBtn = createPillButton("Falar", "#174550", "#FFFFFF", "#E07A4B") {
+                startVoiceFromMenu()
+            }
+            val textBtn = createPillButton("Digitar", "#E07A4B", "#FFFFFF", null) {
+                dismissActionPill(returnToStealth = false)
+                showQuickTextOverlay()
+            }
+            val listBtn = createPillButton("Lista", "#1A2026", "#F2F0EA", "#7D4329") {
+                dismissActionPill(returnToStealth = false)
+                showFloatingListOverlay()
+            }
+            val closeBtn = createPillButton("✕", "#12161B", "#96A0AA", "#252D36") {
                 dismissActionPill(returnToStealth = true)
             }
             pill.addView(micBtn)
             pill.addView(spacerView(6))
             pill.addView(textBtn)
             pill.addView(spacerView(6))
-            pill.addView(appBtn)
+            pill.addView(listBtn)
             pill.addView(spacerView(6))
             pill.addView(closeBtn)
+            }
         }
 
         pill.measure(
@@ -622,13 +820,71 @@ class FloatingBubbleService : LifecycleService() {
         windowManager.addView(pill, lp)
     }
 
+    private fun showCancelDropZone() {
+        if (cancelZoneView != null) return
+        val tv = TextView(this).apply {
+            text = "✕  Arraste aqui para cancelar"
+            setTextColor(Color.parseColor("#B84A39"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dpToPx(18), dpToPx(11), dpToPx(18), dpToPx(11))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F5DDD6"))
+                cornerRadius = dpToPx(22).toFloat()
+                setStroke(dpToPx(2), Color.parseColor("#B84A39"))
+            }
+            setOnClickListener { cancelRecording(showToast = true) }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = navigationBarHeightPx() + dpToPx(26)
+        }
+        cancelZoneView = tv
+        cancelZoneParams = lp
+        runCatching { windowManager.addView(tv, lp) }
+    }
+
+    private fun updateCancelZoneVisual(hovered: Boolean) {
+        val tv = cancelZoneView ?: return
+        tv.text = if (hovered) "Solte para cancelar!" else "✕  Arraste aqui para cancelar"
+        tv.setTextColor(if (hovered) Color.WHITE else Color.parseColor("#B84A39"))
+        tv.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (hovered) "#B84A39" else "#F5DDD6"))
+            cornerRadius = dpToPx(22).toFloat()
+            setStroke(dpToPx(2), Color.parseColor("#B84A39"))
+        }
+        tv.animate().scaleX(if (hovered) 1.08f else 1.0f).scaleY(if (hovered) 1.08f else 1.0f).setDuration(120L).start()
+    }
+
+    private fun dismissCancelDropZone() {
+        cancelZoneView?.let { v ->
+            runCatching { windowManager.removeView(v) }
+        }
+        cancelZoneView = null
+        cancelZoneParams = null
+        isHoveringCancelZone = false
+    }
+
     private fun updateRecordingPillTimer() {
         val pill = actionPillView as? LinearLayout ?: return
         val btn = pill.findViewWithTag<TextView>("REC_TIMER") ?: return
+        val liveText = nativeSpeech.livePartialTranscript.value
+        if (nativeSpeech.isListening.value && liveText.isNotBlank()) {
+            val clipped = if (liveText.length > 24) "…${liveText.takeLast(23)}" else liveText
+            btn.text = "$clipped • Enviar"
+            return
+        }
         val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).coerceAtLeast(0L)
         val mm = elapsedSec / 60
         val ss = elapsedSec % 60
-        btn.text = String.format("● %d:%02d Enviar", mm, ss)
+        btn.text = String.format("%d:%02d  Enviar", mm, ss)
     }
 
     private fun startVoiceFromMenu() {
@@ -644,14 +900,43 @@ class FloatingBubbleService : LifecycleService() {
         }
         vibrateShort(45L)
         recordingStartMs = System.currentTimeMillis()
-        recorder.startRecording()
-        showActionPill()
+        val app = application as VabApplication
+        lifecycleScope.launch {
+            val preferNative = app.settingsRepository.getSnapshot().useNativeAndroidSpeech
+            if (preferNative && nativeSpeech.isAvailable()) {
+                val started = nativeSpeech.startListening(
+                    onFinalTranscript = { spoken ->
+                        dismissCancelDropZone()
+                        dismissActionPill(returnToStealth = true)
+                        app.queueOrchestrator.enqueueText(spoken)
+                    },
+                    onError = {
+                        recorder.startRecording()
+                        showActionPill()
+                        showCancelDropZone()
+                    }
+                )
+                if (started) {
+                    showActionPill()
+                    showCancelDropZone()
+                    return@launch
+                }
+            }
+            recorder.startRecording()
+            showActionPill()
+            showCancelDropZone()
+        }
     }
 
     private fun stopRecordingAndEnqueue() {
         val app = application as VabApplication
         vibrateShort(35L)
+        dismissCancelDropZone()
         dismissActionPill(returnToStealth = true)
+        if (nativeSpeech.isListening.value) {
+            nativeSpeech.stopListening()
+            return
+        }
         lifecycleScope.launch {
             val wavFile = recorder.stopRecording()
             if (wavFile != null) {
@@ -660,12 +945,20 @@ class FloatingBubbleService : LifecycleService() {
         }
     }
 
-    private fun cancelRecording() {
-        vibrateShort(25L)
+    private fun cancelRecording(showToast: Boolean = false) {
+        vibrateShort(45L)
+        dismissCancelDropZone()
         dismissActionPill(returnToStealth = true)
-        lifecycleScope.launch {
-            val wav = recorder.stopRecording()
-            wav?.delete()
+        if (nativeSpeech.isListening.value) {
+            nativeSpeech.cancel()
+        } else {
+            lifecycleScope.launch {
+                val wav = recorder.stopRecording()
+                wav?.delete()
+            }
+        }
+        if (showToast) {
+            Toast.makeText(this, "Áudio cancelado", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -676,7 +969,7 @@ class FloatingBubbleService : LifecycleService() {
         actionPillView = null
         actionPillParams = null
         isActionMenuOpen = false
-        if (returnToStealth && !recorder.isRecording.value && !isTypingOverlayOpen) {
+        if (returnToStealth && !recorder.isRecording.value && !nativeSpeech.isListening.value && !isTypingOverlayOpen && !isListOverlayOpen) {
             updateBuddyDockPosition(active = false)
         }
     }
@@ -685,17 +978,21 @@ class FloatingBubbleService : LifecycleService() {
         label: String,
         bgHex: String,
         fgHex: String,
+        strokeHex: String? = null,
         onClick: () -> Unit
     ): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(Color.parseColor(fgHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dpToPx(11), dpToPx(8), dpToPx(11), dpToPx(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
-                cornerRadius = dpToPx(16).toFloat()
+                cornerRadius = dpToPx(8).toFloat()
+                if (strokeHex != null) {
+                    setStroke(dpToPx(1), Color.parseColor(strokeHex))
+                }
             }
             setOnClickListener { onClick() }
         }
@@ -718,33 +1015,33 @@ class FloatingBubbleService : LifecycleService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dpToPx(18), dpToPx(16), dpToPx(18), dpToPx(16))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFFFFF"))
-                cornerRadius = dpToPx(16).toFloat()
-                setStroke(dpToPx(1), Color.parseColor("#E2E0D8"))
+                setColor(Color.parseColor("#0A0D10"))
+                cornerRadius = dpToPx(12).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#E07A4B"))
             }
-            elevation = dpToPx(8).toFloat()
+            elevation = dpToPx(6).toFloat()
         }
 
         val title = TextView(this).apply {
-            text = "Manda pro Buddy"
-            setTextColor(Color.parseColor("#1F1E1D"))
+            text = "Bloco de nota rápida"
+            setTextColor(Color.parseColor("#F2F0EA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
         }
 
         val input = EditText(this).apply {
             hint = "O que você não quer esquecer?"
-            setHintTextColor(Color.parseColor("#5E6C84"))
-            setTextColor(Color.parseColor("#1F1E1D"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setHintTextColor(Color.parseColor("#96A0AA"))
+            setTextColor(Color.parseColor("#F2F0EA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             maxLines = 4
             imeOptions = EditorInfo.IME_ACTION_SEND
             setPadding(dpToPx(12), dpToPx(10), dpToPx(12), dpToPx(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F7F5F0"))
-                cornerRadius = dpToPx(10).toFloat()
-                setStroke(dpToPx(1), Color.parseColor("#E2E0D8"))
+                setColor(Color.parseColor("#050709"))
+                cornerRadius = dpToPx(8).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#252D36"))
             }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -763,20 +1060,21 @@ class FloatingBubbleService : LifecycleService() {
 
         val cancelBtn = TextView(this).apply {
             text = "Cancelar"
-            setTextColor(Color.parseColor("#5E6C84"))
+            setTextColor(Color.parseColor("#96A0AA"))
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8))
             setOnClickListener { dismissQuickTextOverlay() }
         }
 
         val sendBtn = TextView(this).apply {
-            text = "Mandar"
+            text = "Guardar"
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#C96442"))
-                cornerRadius = dpToPx(10).toFloat()
+                setColor(Color.parseColor("#174550"))
+                cornerRadius = dpToPx(8).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#E07A4B"))
             }
             setOnClickListener {
                 val txt = input.text?.toString()?.trim().orEmpty()
@@ -832,7 +1130,279 @@ class FloatingBubbleService : LifecycleService() {
         quickInputCardView = null
         isTypingOverlayOpen = false
         runCatching { windowManager.removeView(card) }
-        updateBuddyDockPosition(active = isActionMenuOpen || recorder.isRecording.value)
+        updateBuddyDockPosition(active = isActionMenuOpen || recorder.isRecording.value || nativeSpeech.isListening.value || isListOverlayOpen)
+    }
+
+    private fun showFloatingListOverlay() {
+        dismissFloatingListOverlay()
+        isListOverlayOpen = true
+        updateBuddyDockPosition(active = true)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(14), dpToPx(12), dpToPx(14), dpToPx(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0A0D10"))
+                cornerRadius = dpToPx(12).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#E07A4B"))
+            }
+            elevation = dpToPx(8).toFloat()
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val titleView = TextView(this).apply {
+            text = "● VAB • Lista"
+            setTextColor(Color.parseColor("#F2F0EA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val quickVoiceBtn = createPillButton("+ Falar", "#174550", "#FFFFFF", "#E07A4B") {
+            dismissFloatingListOverlay()
+            startVoiceFromMenu()
+        }
+
+        val quickTextBtn = createPillButton("+ Nota", "#E07A4B", "#FFFFFF", null) {
+            dismissFloatingListOverlay()
+            showQuickTextOverlay()
+        }
+
+        val openAppBtn = createPillButton("Abrir", "#1A2026", "#F2F0EA", "#6BBEC9") {
+            dismissFloatingListOverlay()
+            openMainAppFromOverlay()
+        }
+
+        val closeBtn = createPillButton("✕", "#12161B", "#96A0AA", "#252D36") {
+            dismissFloatingListOverlay()
+        }
+
+        headerRow.addView(titleView)
+        headerRow.addView(quickVoiceBtn)
+        headerRow.addView(spacerView(4))
+        headerRow.addView(quickTextBtn)
+        headerRow.addView(spacerView(4))
+        headerRow.addView(openAppBtn)
+        headerRow.addView(spacerView(4))
+        headerRow.addView(closeBtn)
+
+        val bodyColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dpToPx(10), 0, 0)
+        }
+        listOverlayContainer = bodyColumn
+
+        val scroll = ScrollView(this).apply {
+            addView(bodyColumn)
+        }
+        val maxBodyH = (currentScreenHeight() * 0.44f).toInt().coerceAtLeast(dpToPx(180))
+        val scrollLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            maxBodyH
+        )
+
+        root.addView(headerRow)
+        root.addView(scroll, scrollLp)
+
+        val panelLp = WindowManager.LayoutParams(
+            (currentScreenWidth() * 0.90f).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            dimAmount = 0.25f
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = statusBarHeightPx() + dpToPx(58)
+        }
+
+        listOverlayCardView = root
+        populateFloatingListContents()
+        runCatching { windowManager.addView(root, panelLp) }
+    }
+
+    private fun populateFloatingListContents() {
+        val container = listOverlayContainer ?: return
+        container.removeAllViews()
+        val app = application as VabApplication
+
+        val activeJobs = OverlayBoundsCalculator.filterActiveJobs(activeQueueItemsSnapshot)
+        if (activeJobs.isNotEmpty()) {
+            val jobsHeader = TextView(this).apply {
+                text = "EM ANDAMENTO (${activeJobs.size})"
+                setTextColor(Color.parseColor("#E07A4B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            container.addView(jobsHeader)
+
+            for (job in activeJobs) {
+                val jobRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#050709"))
+                        cornerRadius = dpToPx(8).toFloat()
+                        setStroke(dpToPx(1), Color.parseColor("#7D4329"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dpToPx(6) }
+                }
+
+                val topLine = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val labelTxt = TextView(this).apply {
+                    val statusTag = when (job.status) {
+                        QueueStatus.DECIDING -> "PENSANDO"
+                        QueueStatus.TRANSCRIBING -> "OUVINDO"
+                        QueueStatus.WAITING_EDITOR -> "NO EDITOR"
+                        else -> "NA FILA"
+                    }
+                    val inputPreview = job.contentText.ifBlank { "Áudio" }.take(46)
+                    text = "[$statusTag] $inputPreview"
+                    setTextColor(Color.parseColor("#F2F0EA"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val cancelBtn = createPillButton("Cancelar", "#E07A4B", "#FFFFFF", null) {
+                    vibrateShort(40L)
+                    app.queueOrchestrator.cancelItem(job.id)
+                    Toast.makeText(this, "Organização cancelada", Toast.LENGTH_SHORT).show()
+                }
+                topLine.addView(labelTxt)
+                topLine.addView(spacerView(6))
+                topLine.addView(cancelBtn)
+                jobRow.addView(topLine)
+
+                val liveThought = if (liveThinkingSnapshot?.first == job.id) liveThinkingSnapshot?.second else null
+                val thoughtPreview = when {
+                    !liveThought.isNullOrBlank() -> liveThought.take(260)
+                    job.status == QueueStatus.DECIDING -> "Interpretando pedido no contexto local..."
+                    else -> null
+                }
+                if (!thoughtPreview.isNullOrBlank()) {
+                    val thinkView = TextView(this).apply {
+                        text = "> $thoughtPreview"
+                        setTextColor(Color.parseColor("#6BBEC9"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setPadding(0, dpToPx(4), 0, 0)
+                    }
+                    jobRow.addView(thinkView)
+                }
+                container.addView(jobRow)
+            }
+        }
+
+        val latestDoneThought = activeQueueItemsSnapshot.firstOrNull {
+            it.status in listOf(QueueStatus.APPLIED, QueueStatus.INVALID) && it.reasoningText.isNotBlank()
+        }
+        if (latestDoneThought != null) {
+            val doneThinkCard = TextView(this).apply {
+                text = "> Último raciocínio: ${latestDoneThought.reasoningText.take(200)}"
+                setTextColor(Color.parseColor("#96A0AA"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#050709"))
+                    cornerRadius = dpToPx(6).toFloat()
+                    setStroke(dpToPx(1), Color.parseColor("#252D36"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dpToPx(8) }
+            }
+            container.addView(doneThinkCard)
+        }
+
+        val openTickets = app.boardRepository.board.value.openTicketsWithSection().take(18)
+        val listHeader = TextView(this).apply {
+            text = "CHECKLIST ABERTO (${openTickets.size})"
+            setTextColor(Color.parseColor("#6BBEC9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dpToPx(if (activeJobs.isNotEmpty()) 12 else 0), 0, dpToPx(4))
+        }
+        container.addView(listHeader)
+
+        if (openTickets.isEmpty()) {
+            val emptyTxt = TextView(this).apply {
+                text = "Nenhuma tarefa pendente na lista."
+                setTextColor(Color.parseColor("#96A0AA"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dpToPx(4), 0, dpToPx(4))
+            }
+            container.addView(emptyTxt)
+        } else {
+            for ((secName, ticket) in openTickets) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#12161B"))
+                        cornerRadius = dpToPx(8).toFloat()
+                        setStroke(dpToPx(1), Color.parseColor("#252D36"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dpToPx(5) }
+                    setOnClickListener {
+                        vibrateShort(25L)
+                        lifecycleScope.launch {
+                            app.boardRepository.toggleTicketCompleted(ticket.id)
+                            populateFloatingListContents()
+                        }
+                    }
+                }
+                val whenStr = listOfNotNull(ticket.deadline, ticket.time).joinToString(" ")
+                val meta = buildString {
+                    append("[${ticket.priority.name}] $secName")
+                    if (whenStr.isNotEmpty()) append(" • $whenStr")
+                }
+                val metaView = TextView(this).apply {
+                    text = meta
+                    setTextColor(Color.parseColor("#F29D74"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                val titleView = TextView(this).apply {
+                    text = "□ ${ticket.title}"
+                    setTextColor(Color.parseColor("#F2F0EA"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setPadding(0, dpToPx(2), 0, 0)
+                }
+                card.addView(metaView)
+                card.addView(titleView)
+                if (ticket.notes.isNotBlank()) {
+                    val noteView = TextView(this).apply {
+                        text = ticket.notes
+                        setTextColor(Color.parseColor("#6BBEC9"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setPadding(0, dpToPx(3), 0, 0)
+                    }
+                    card.addView(noteView)
+                }
+                container.addView(card)
+            }
+        }
+    }
+
+    private fun dismissFloatingListOverlay() {
+        val card = listOverlayCardView ?: return
+        listOverlayCardView = null
+        listOverlayContainer = null
+        isListOverlayOpen = false
+        runCatching { windowManager.removeView(card) }
+        updateBuddyDockPosition(active = isActionMenuOpen || recorder.isRecording.value || nativeSpeech.isListening.value || isTypingOverlayOpen)
     }
 
     private fun vibrateShort(durationMs: Long) {
@@ -856,11 +1426,19 @@ class FloatingBubbleService : LifecycleService() {
         ).toInt()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        (application as? VabApplication)?.queueOrchestrator?.releaseRamIfQueueIdle()
+    }
+
     override fun onDestroy() {
+        (application as? VabApplication)?.queueOrchestrator?.releaseRamIfQueueIdle()
         animationLoopJob?.cancel()
         edgeAnimator?.cancel()
+        dismissCancelDropZone()
         dismissActionPill(returnToStealth = false)
         dismissQuickTextOverlay()
+        dismissFloatingListOverlay()
         bubbleView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
@@ -873,9 +1451,12 @@ class FloatingBubbleService : LifecycleService() {
     }
 }
 
+/**
+ * Overlay do Buddy sem moldura quadrada ou círculo lateral:
+ * apenas a silhueta geométrica monocromática #2B7A88 com outline branco puro #FFFFFF e kaomoji.
+ */
 private class BuddyBubbleOverlayView(
     context: Context,
-    private var dna: BuddyDna,
     private val onSingleTap: () -> Unit,
     private val onLongPress: () -> Unit,
     private val onDragStart: () -> Unit,
@@ -883,58 +1464,35 @@ private class BuddyBubbleOverlayView(
     private val onDragEnd: () -> Unit
 ) : View(context) {
 
-    fun setDna(newDna: BuddyDna) {
-        dna = newDna
-        postInvalidate()
-    }
+    private val renderer = MonoBuddyRenderer(context)
+    private val monoTypeface = runCatching {
+        ResourcesCompat.getFont(context, R.font.ibm_plex_mono_bold) ?: Typeface.DEFAULT_BOLD
+    }.getOrElse { Typeface.DEFAULT_BOLD }
 
-    private val spriteBitmap = Bitmap.createBitmap(
-        BuddyGenerator.GRID_SIZE,
-        BuddyGenerator.GRID_SIZE,
-        Bitmap.Config.ARGB_8888
-    )
-    private val pixelPaint = Paint().apply {
-        isAntiAlias = false
-        isFilterBitmap = false
-        isDither = false
-    }
-    private val bgGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bgRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.5f
-    }
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#C96442")
+        color = MonoBuddyEngine.COLOR_CLAY_ORANGE
+    }
+    private val badgeOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 26f
-        typeface = Typeface.DEFAULT_BOLD
+        textSize = 24f
+        typeface = monoTypeface
         textAlign = Paint.Align.CENTER
     }
-    private val micBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#C96442")
-    }
-    private val micIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL
-    }
-    private val micStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val dstRect = Rect()
-    private val ovalRect = RectF()
-    private val micRect = RectF()
 
-    private var currentState = BuddyVisualState.IDLE_CHILL
-    private var currentTick = 0
+    private var currentMode = MonoShapeMode.OCTAGON
+    private var currentFaceIdx = 0
+    private var currentBlinking = false
+    private var currentAmplitude = 0f
     private var badgeCount = 0
     private var isStealth = true
     private var jiggleBurstUntilMs = 0L
+    private val createdMs = System.currentTimeMillis()
 
-    // Squash & Stretch (deformação elástica ao arrastar ou jogar de um lado pro outro)
     private var squashScaleX = 1f
     private var squashScaleY = 1f
     private var dragTiltDeg = 0f
@@ -955,7 +1513,7 @@ private class BuddyBubbleOverlayView(
     }
 
     fun triggerJiggle() {
-        jiggleBurstUntilMs = System.currentTimeMillis() + 480L
+        jiggleBurstUntilMs = System.currentTimeMillis() + 420L
         postInvalidate()
     }
 
@@ -983,7 +1541,6 @@ private class BuddyBubbleOverlayView(
             duration = 460L
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
-                // Mola amortecida: aperta na parede primeiro (-cos) e volta oscilando
                 val env = exp(-5.0 * t).toFloat()
                 val wave = -cos(t * Math.PI * 2.5).toFloat() * strength * env
                 squashScaleX = 1f + wave
@@ -996,26 +1553,19 @@ private class BuddyBubbleOverlayView(
     }
 
     fun updateFrame(
-        state: BuddyVisualState,
-        tick: Int,
+        mode: MonoShapeMode,
+        faceIndex: Int,
+        isBlinking: Boolean,
         amplitude: Float,
         queueBadgeCount: Int,
         stealthMode: Boolean
     ) {
-        currentState = state
-        currentTick = tick
+        currentMode = mode
+        currentFaceIdx = faceIndex
+        currentBlinking = isBlinking
+        currentAmplitude = amplitude
         badgeCount = queueBadgeCount
         isStealth = stealthMode
-        val pixels = BuddyGenerator.renderFrame(dna, state, tick, amplitude)
-        spriteBitmap.setPixels(
-            pixels,
-            0,
-            BuddyGenerator.GRID_SIZE,
-            0,
-            0,
-            BuddyGenerator.GRID_SIZE,
-            BuddyGenerator.GRID_SIZE
-        )
         postInvalidate()
     }
 
@@ -1023,23 +1573,21 @@ private class BuddyBubbleOverlayView(
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val radius = (width.coerceAtMost(height) / 2f) * 0.88f
-
         val now = System.currentTimeMillis()
+        val timeSec = (now - createdMs) / 1000f
         val burstActive = now < jiggleBurstUntilMs
+
         val angle = when {
-            burstActive -> sin(now * 0.04).toFloat() * 8f
+            burstActive -> sin(now * 0.04).toFloat() * 7f
             abs(dragTiltDeg) > 0.2f -> dragTiltDeg
-            currentState == BuddyVisualState.LISTENING || currentState == BuddyVisualState.NOTING ->
-                sin(currentTick * 0.7).toFloat() * 2.5f
-            currentState == BuddyVisualState.ORGANIZING || currentState == BuddyVisualState.CELEBRATING ->
-                sin(currentTick * 0.8).toFloat() * 3.5f
-            else -> 0f // Idle calmo, sem balançar à toa
+            currentMode == MonoShapeMode.SPIKY14 -> sin(timeSec * 3.0f) * 2.5f
+            currentMode == MonoShapeMode.TERMINAL -> sin(timeSec * 4.0f) * 1.8f
+            else -> 0f
         }
 
         val baseScale = when {
-            burstActive -> 1.06f
-            currentState == BuddyVisualState.CELEBRATING -> 1.04f
+            burstActive -> 1.07f
+            currentMode == MonoShapeMode.CHECKMARK -> 1.04f
             !isStealth -> 1.0f
             else -> 0.96f
         }
@@ -1048,55 +1596,34 @@ private class BuddyBubbleOverlayView(
         canvas.rotate(angle, cx, cy)
         canvas.scale(baseScale * squashScaleX, baseScale * squashScaleY, cx, cy)
 
-        bgGlowPaint.color = when (currentState) {
-            BuddyVisualState.LISTENING -> Color.argb(235, 250, 232, 224)
-            BuddyVisualState.NOTING -> Color.argb(235, 233, 242, 255)
-            BuddyVisualState.ORGANIZING -> Color.argb(235, 250, 232, 224)
-            BuddyVisualState.IDLE_STRESSED_P1 -> Color.argb(225, 255, 244, 229)
-            else -> if (isStealth) Color.argb(175, 250, 248, 245) else Color.argb(242, 255, 255, 255)
-        }
-        bgRingPaint.color = when (currentState) {
-            BuddyVisualState.LISTENING -> Color.parseColor("#C96442")
-            BuddyVisualState.NOTING, BuddyVisualState.ORGANIZING -> Color.parseColor("#0052CC")
-            else -> Color.parseColor("#D5D2C8")
+        val spike = if (currentMode == MonoShapeMode.SPIKY14) {
+            (0.68f + currentAmplitude * 0.52f).coerceIn(0.60f, 1.22f)
+        } else {
+            1.0f
         }
 
-        ovalRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
-        canvas.drawOval(ovalRect, bgGlowPaint)
-        canvas.drawOval(ovalRect, bgRingPaint)
-
-        val pad = (width * 0.13f).toInt()
-        dstRect.set(pad, pad, width - pad, height - pad)
-        canvas.drawBitmap(spriteBitmap, null, dstRect, pixelPaint)
-
-        // Símbolo de Microfone vetorial quando estiver ouvindo
-        if (currentState == BuddyVisualState.LISTENING) {
-            val mx = width * 0.22f
-            val my = height * 0.22f
-            val mr = width * 0.16f
-            canvas.drawCircle(mx, my, mr, micBadgeBgPaint)
-
-            // Cápsula do microfone
-            val capW = mr * 0.42f
-            val capH = mr * 0.62f
-            micRect.set(mx - capW / 2f, my - capH * 0.72f, mx + capW / 2f, my + capH * 0.25f)
-            canvas.drawRoundRect(micRect, capW / 2f, capW / 2f, micIconPaint)
-
-            // Arco e haste do microfone
-            micStrokePaint.strokeWidth = (mr * 0.17f).coerceAtLeast(2f)
-            val arcR = mr * 0.44f
-            micRect.set(mx - arcR, my - arcR * 0.75f, mx + arcR, my + arcR * 0.65f)
-            canvas.drawArc(micRect, 15f, 150f, false, micStrokePaint)
-            canvas.drawLine(mx, my + arcR * 0.65f, mx, my + mr * 0.58f, micStrokePaint)
-            canvas.drawLine(mx - mr * 0.28f, my + mr * 0.58f, mx + mr * 0.28f, my + mr * 0.58f, micStrokePaint)
-        }
+        // ZERO moldura ao redor: apenas o corpo #2B7A88 + outline branco #FFFFFF flutuando
+        renderer.draw(
+            canvas = canvas,
+            widthPx = width.toFloat(),
+            heightPx = height.toFloat(),
+            mode = currentMode,
+            faceIndex = currentFaceIdx,
+            isBlinking = currentBlinking,
+            timeSec = timeSec,
+            spikeFactor = spike,
+            outlineFactor = 1.16f,
+            drawDarkStageBg = false,
+            isCompactOverlay = true
+        )
 
         if (badgeCount > 0) {
-            val bx = width * 0.80f
-            val by = height * 0.22f
-            val br = width * 0.16f
+            val bx = width * 0.72f
+            val by = height * 0.24f
+            val br = width * 0.125f
             canvas.drawCircle(bx, by, br, badgePaint)
-            badgeTextPaint.textSize = br * 1.25f
+            canvas.drawCircle(bx, by, br, badgeOutlinePaint)
+            badgeTextPaint.textSize = br * 1.2f
             canvas.drawText(
                 badgeCount.coerceAtMost(9).toString(),
                 bx,

@@ -12,19 +12,29 @@ import kotlin.math.sqrt
  */
 object AudioPreProcessor {
 
+    const val MAX_AUDIO_SECONDS = 60
+    const val A54_OPTIMAL_THREADS = 4
+
     fun preprocessForWhisper(samples: FloatArray, sampleRate: Int = 16000): FloatArray {
         val minSamples = (sampleRate * 0.18f).toInt().coerceAtLeast(1)
         if (samples.size < minSamples) return FloatArray(0)
 
-        var sum = 0.0
-        for (s in samples) sum += s.toDouble()
-        val mean = (sum / samples.size).toFloat()
+        val maxSamples = (sampleRate * MAX_AUDIO_SECONDS).coerceAtLeast(minSamples)
+        val boundedSamples = if (samples.size > maxSamples) {
+            samples.copyOfRange(0, maxSamples)
+        } else {
+            samples
+        }
 
-        val centered = FloatArray(samples.size)
+        var sum = 0.0
+        for (s in boundedSamples) sum += s.toDouble()
+        val mean = (sum / boundedSamples.size).toFloat()
+
+        val centered = FloatArray(boundedSamples.size)
         var peak = 0f
         var sumSq = 0.0
-        for (i in samples.indices) {
-            val v = (samples[i] - mean).coerceIn(-1f, 1f)
+        for (i in boundedSamples.indices) {
+            val v = (boundedSamples[i] - mean).coerceIn(-1f, 1f)
             centered[i] = v
             val av = abs(v)
             if (av > peak) peak = av
