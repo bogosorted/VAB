@@ -8,6 +8,7 @@ import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyDna
 import com.aragao.vab.core.buddy.BuddyGenerator
 import com.aragao.vab.core.markdown.BoardRepository
+import com.aragao.vab.data.classroom.ClassroomRepository
 import com.aragao.vab.data.queue.QueueDatabase
 import com.aragao.vab.data.queue.QueueOrchestrator
 import com.aragao.vab.data.settings.SettingsRepository
@@ -32,6 +33,8 @@ class VabApplication : Application() {
 
     lateinit var modelManager: ModelManager
         private set
+
+    internal val classroomRepository by lazy { ClassroomRepository(this) }
 
     lateinit var queueDatabase: QueueDatabase
         private set

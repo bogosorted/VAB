@@ -15,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -47,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -54,6 +56,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,14 +69,19 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyVisualState
 import com.aragao.vab.core.buddy.FacePattern
+import com.aragao.vab.data.queue.QueueStatus
+import com.aragao.vab.ui.ClassroomViewModel
 import com.aragao.vab.ui.VabViewModel
 import com.aragao.vab.ui.screens.BoardScreen
+import com.aragao.vab.ui.screens.ClassroomScreen
 import com.aragao.vab.ui.screens.QueueScreen
 import com.aragao.vab.ui.screens.SettingsScreen
+import com.aragao.vab.ui.screens.TaskChoiceDialog
 import com.aragao.vab.ui.theme.VabTheme
 import kotlinx.coroutines.delay
 import java.time.LocalDate
@@ -113,6 +122,10 @@ class MainActivity : ComponentActivity() {
                 val colors = VabTheme.colors
                 val context = LocalContext.current
 
+                val classroomVm: ClassroomViewModel = viewModel()
+                ClassroomAuthorizationHost(classroomVm)
+                val screenState = rememberSaveableStateHolder()
+                var showClassroom by rememberSaveable { mutableStateOf(false) }
                 var showTopDrawer by remember { mutableStateOf(false) }
                 var drawerTab by remember { mutableIntStateOf(0) } // 0=Bastidores | 1=Buddy & Ajustes
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -194,6 +207,8 @@ class MainActivity : ComponentActivity() {
                 val importingModel by vm.importingModel.collectAsState()
                 val latestInvalidNotice by vm.latestInvalidNoticeFlow.collectAsState()
                 val latestMemoryNotice by vm.latestMemoryNoticeFlow.collectAsState()
+                val rawEditorLocked by vm.isRawEditorLockedFlow.collectAsState()
+                val pendingTaskChoice = queueItems.filter { it.status == QueueStatus.WAITING_TASK_CHOICE }.minByOrNull { it.id }
 
                 LaunchedEffect(buddyDna, settings.darkBrandIcon) {
                     AppIconManager.updateActivityTaskDescription(this@MainActivity, buddyDna, settings.darkBrandIcon)
@@ -212,7 +227,7 @@ class MainActivity : ComponentActivity() {
                     isRecordingVoice -> BuddyVisualState.LISTENING
                     isTypingInApp -> BuddyVisualState.NOTING
                     isCelebrating -> BuddyVisualState.CELEBRATING
-                    latestInvalidNotice != null -> BuddyVisualState.QUESTION
+                    latestInvalidNotice != null || pendingTaskChoice != null -> BuddyVisualState.QUESTION
                     liveThinking != null || activeQueueCount > 0 -> BuddyVisualState.THINKING
                     board.hasUrgentDueOrOverdueP1(LocalDate.now().toString()) -> BuddyVisualState.IDLE_STRESSED_P1
                     else -> BuddyVisualState.IDLE_CHILL
@@ -233,49 +248,57 @@ class MainActivity : ComponentActivity() {
                         .statusBarsPadding()
                         .navigationBarsPadding()
                 ) {
-                    // Visão 1: Folha de Notas Limpa
-                    BoardScreen(
-                        buddyVisualState = buddyVisualState,
-                        facePattern = facePattern,
-                        audioAmplitude = voiceAmplitude,
-                        isRecordingVoice = isRecordingVoice,
-                        liveSpeechPreview = liveSpeechPreview,
-                        isTypingInApp = isTypingInApp,
-                        activeQueueCount = activeQueueCount,
-                        liveThinking = liveThinking,
-                        activeStageLabel = modelStatus.inferenceStage.takeIf { it != com.aragao.vab.core.ai.AiInferenceStage.IDLE }?.shortLabel,
-                        board = board,
-                        rawMarkdown = rawMd,
-                        queueItems = queueItems,
-                        latestInvalidNotice = latestInvalidNotice,
-                        latestMemoryNotice = latestMemoryNotice,
-                        hasMicPermission = hasMicPerm,
-                        onRequestMicPermission = {
-                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                        },
-                        onDismissInvalidNotice = vm::dismissInvalidNotice,
-                        onDismissMemoryNotice = vm::dismissMemoryNotice,
-                        onOpenTopDrawer = { openQueueFirst ->
-                            drawerTab = if (openQueueFirst) 0 else 1
-                            if (drawerTab == 1) vm.refreshModels()
-                            showTopDrawer = true
-                        },
-                        onToggleTicket = vm::toggleTicket,
-                        onDeleteTicket = vm::deleteTicket,
-                        onUpdateTicketInline = vm::updateTicketInline,
-                        onUpdateTicketSchedule = vm::updateTicketSchedule,
-                        onCreateManualNote = vm::createManualNote,
-                        onAddSectionTab = vm::addSectionTab,
-                        onRemoveSectionTab = vm::removeSectionTab,
-                        onSetRawEditorLocked = vm::setRawEditorLocked,
-                        onSaveRawMarkdown = vm::saveRawMarkdownAndUnlock,
-                        onTypingChanged = vm::setTypingInApp,
-                        onEnqueueQuickText = vm::enqueueQuickText,
-                        onStartVoiceRecord = { vm.startInAppVoiceRecording(holdToTalk = true) },
-                        onSetVoiceHoldMode = vm::setInAppVoiceHoldMode,
-                        onFinishVoiceRecord = vm::finishInAppVoiceRecording,
-                        onCancelVoiceRecord = vm::cancelInAppVoiceRecording
-                    )
+                    if (showClassroom) {
+                        screenState.SaveableStateProvider("classroom") {
+                            ClassroomScreen(classroomVm, onBack = { showClassroom = false })
+                        }
+                    } else {
+                        screenState.SaveableStateProvider("board") {
+                            BoardScreen(
+                                buddyVisualState = buddyVisualState,
+                                facePattern = facePattern,
+                                audioAmplitude = voiceAmplitude,
+                                isRecordingVoice = isRecordingVoice,
+                                liveSpeechPreview = liveSpeechPreview,
+                                isTypingInApp = isTypingInApp,
+                                activeQueueCount = activeQueueCount,
+                                liveThinking = liveThinking,
+                                activeStageLabel = modelStatus.inferenceStage.takeIf { it != com.aragao.vab.core.ai.AiInferenceStage.IDLE }?.shortLabel,
+                                board = board,
+                                rawMarkdown = rawMd,
+                                queueItems = queueItems,
+                                latestInvalidNotice = latestInvalidNotice,
+                                latestMemoryNotice = latestMemoryNotice,
+                                hasMicPermission = hasMicPerm,
+                                onRequestMicPermission = {
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                },
+                                onDismissInvalidNotice = vm::dismissInvalidNotice,
+                                onDismissMemoryNotice = vm::dismissMemoryNotice,
+                                onOpenTopDrawer = { openQueueFirst ->
+                                    drawerTab = if (openQueueFirst) 0 else 1
+                                    if (drawerTab == 1) vm.refreshModels()
+                                    showTopDrawer = true
+                                },
+                                onOpenClassroom = { showClassroom = true },
+                                onToggleTicket = vm::toggleTicket,
+                                onDeleteTicket = vm::deleteTicket,
+                                onUpdateTicketInline = vm::updateTicketInline,
+                                onUpdateTicketSchedule = vm::updateTicketSchedule,
+                                onCreateManualNote = vm::createManualNote,
+                                onAddSectionTab = vm::addSectionTab,
+                                onRemoveSectionTab = vm::removeSectionTab,
+                                onSetRawEditorLocked = vm::setRawEditorLocked,
+                                onSaveRawMarkdown = vm::saveRawMarkdownAndUnlock,
+                                onTypingChanged = vm::setTypingInApp,
+                                onEnqueueQuickText = vm::enqueueQuickText,
+                                onStartVoiceRecord = { vm.startInAppVoiceRecording(holdToTalk = true) },
+                                onSetVoiceHoldMode = vm::setInAppVoiceHoldMode,
+                                onFinishVoiceRecord = vm::finishInAppVoiceRecording,
+                                onCancelVoiceRecord = vm::cancelInAppVoiceRecording
+                            )
+                        }
+                    }
 
                     // Visão 2: Gaveta Superior (Bastidores + Buddy & Ajustes)
                     AnimatedVisibility(
@@ -473,6 +496,17 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    if (pendingTaskChoice != null && !showStartupOverlayDialog && !rawEditorLocked &&
+                        !isRecordingVoice && !isTypingInApp
+                    ) {
+                        TaskChoiceDialog(
+                            item = pendingTaskChoice,
+                            onChoose = { targetId ->
+                                vm.chooseTask(pendingTaskChoice.id, pendingTaskChoice.rawDecisionJson, targetId)
+                            },
+                            onCancel = { vm.cancelQueueItem(pendingTaskChoice.id) }
+                        )
+                    }
                     if (showStartupOverlayDialog) {
                         AlertDialog(
                             onDismissRequest = {
@@ -528,5 +562,24 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         (application as? VabApplication)?.queueOrchestrator?.releaseRamIfQueueIdle()
         super.onDestroy()
+    }
+}
+
+@Composable
+private fun ClassroomAuthorizationHost(vm: ClassroomViewModel) {
+    val state by vm.ui.collectAsStateWithLifecycle()
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        vm.authorizationResult(it.data)
+    }
+    val resolution = state.resolution
+    LaunchedEffect(resolution) {
+        if (resolution != null) {
+            vm.consumeResolution()
+            try {
+                launcher.launch(IntentSenderRequest.Builder(resolution).build())
+            } catch (error: IllegalStateException) {
+                vm.authorizationFailed(error)
+            }
+        }
     }
 }

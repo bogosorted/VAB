@@ -1,6 +1,6 @@
 # VAB — Virtual Assistant Buddy
 
-**VAB (Virtual Assistant Buddy)** é um aplicativo Android 100% nativo (**Kotlin + Jetpack Compose + C++/JNI**) de **captura e triagem executiva de pendências mentais com fricção zero**, operando totalmente **offline (On-Device AI)**.
+**VAB (Virtual Assistant Buddy)** é um aplicativo Android 100% nativo (**Kotlin + Jetpack Compose + C++/JNI**) de **captura e triagem executiva de pendências mentais com fricção zero**, com **captura, triagem e IA no dispositivo**. A agenda do Google Classroom usa internet para sincronizar as atividades.
 
 Cada dispositivo gera, a partir de uma **seed imutável (`ANDROID_ID`)**, um **Buddy Tamagotchi em Pixel Art Procedural (`16x16`) completamente único** que vive sobre qualquer tela como o próprio botão flutuante do sistema. Com **1 toque**, o usuário narra (ou digita) suas tarefas e ideias sem abrir aplicativos pesados; uma fila em segundo plano utiliza **`whisper.cpp`** para transcrição de voz e **`Qwen2.5-0.5B-Instruct` via `llama.cpp` com Constrained Decoding (Gramática GBNF dinâmica)** para sintetizar anotações, decidir prioridades (`P1`/`P2`/`P3`), inferir prazos (`📅 YYYY-MM-DD`) e organizar tickets diretamente em um **documento Markdown vivo dividido por seções (`vab_board.md`)**.
 
@@ -20,6 +20,8 @@ Cada dispositivo gera, a partir de uma **seed imutável (`ANDROID_ID`)**, um **B
 4. [Estrutura do Repositório](#4-estrutura-do-repositório)
 5. [Metodologia STDD (Specification & Test-Driven Development)](#5-metodologia-stdd-specification--test-driven-development)
 6. [Como Compilar, Testar e Instalar](#6-como-compilar-testar-e-instalar)
+7. [Google Classroom](#google-classroom)
+8. [Memória de tarefas e benchmark](#memória-de-tarefas-e-benchmark)
 
 ---
 
@@ -112,7 +114,7 @@ Exemplo de payload JSON garantido pela gramática:
 
 ### 3.5. Quadro Markdown Vivo (`vab_board.md`) & Visão Dupla Sincronizada
 Implementado em `com.aragao.vab.core.markdown`:
-- O arquivo `vab_board.md` é a única fonte da verdade do aplicativo, mantendo sintaxe Markdown limpa e compatível com editores como o **Obsidian**:
+- O arquivo `vab_board.md` armazena as notas e os tickets do quadro em sintaxe Markdown e compatível com editores como o **Obsidian**:
 
 ```markdown
 ## Urgente
@@ -184,6 +186,8 @@ O desenvolvimento do **VAB** segue **STDD (Specification & Test-Driven Developme
 | **`SPEC-04`** | **Contexto Temporal (`PromptBuilder`)** | Injeção do calendário relativo de 7 dias em PT-BR, instruções Chain-of-Thought de validação (`VALIDO`/`INVALIDO`) com exemplos few-shot e índice compacto apenas de tickets abertos. |
 | **`SPEC-05`** | **Tamagotchi Procedural (`BuddyGenerator`)** | Determinismo bit a bit do `SplitMix64` via `ANDROID_ID`, simetria em `IDLE_CHILL`, caderno + lápis animado (`NOTING`/`LISTENING`), papéis organizando (`ORGANIZING`) e múltiplos estados idle. |
 | **`SPEC-06`** | **Pré-processamento Whisper (`AudioPreProcessor`)** | Remoção de DC offset, descarte de silêncio puro, recorte de bordas com margem e normalização suave de ganho antes do `whisper.cpp` (Beam Search + prompt PT-BR). |
+| **`SPEC-31`** | **Agenda Classroom** | Prazos em horário local, separação de entregas e pendências, notas isoladas por conta e atividade e sugestões locais revisadas pelo aluno. |
+| **`SPEC-32`** | **Memória e inferência de tarefas** | Busca contextual com IDs de tarefas abertas, preservação do fim de notas longas e autocorreção de horário com escopo por tarefa. |
 
 ### Fluxo STDD para Novas Features
 1. **Definir/Atualizar a Especificação (`SPEC-XX`)** no documento de arquitetura e criar o teste correspondente em `app/src/test/java/com/aragao/vab/VabCoreTest.kt`.
@@ -210,7 +214,7 @@ Se precisar provisionar o OpenJDK 17, Android SDK 35, NDK 27 e CMake em uma máq
 ```
 
 ### 5.2. Baixar e Verificar os Modelos Padrão (`SHA-256`)
-O script abaixo baixa os pesos oficiais (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` e `ggml-small-q5_1.bin` para PT-BR; opcional `--qwen-1.5b`) do HuggingFace e valida seus hashes `SHA-256`:
+O script abaixo baixa os pesos oficiais (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` e `ggml-small-q5_1.bin` para PT-BR) do HuggingFace e valida seus hashes `SHA-256`.
 
 ```bash
 ./scripts/download_models.sh
@@ -223,7 +227,7 @@ O script abaixo baixa os pesos oficiais (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` e `
 
 ### 5.4. Perfis de Build (Flavors)
 O projeto possui dois *Product Flavors* a partir do mesmo código-fonte:
-- **`demoBundled` (Recomendado / Produção Offline):** Empacota `qwen-default.gguf` + `whisper-default.bin` diretamente dentro do APK (`noCompress`), funcionando 100% offline assim que instalado:
+- **`demoBundled`** empacota o Qwen2.5 0.5B Instruct dentro do APK. A captura por voz usa o reconhecedor do Android por padrão.
   ```bash
   ./gradlew assembleDemoBundledDebug
   ```
@@ -231,3 +235,39 @@ O projeto possui dois *Product Flavors* a partir do mesmo código-fonte:
   ```bash
   ./gradlew assembleDevSlimDebug
   ```
+
+
+## Google Classroom
+
+Na tela **Notas**, abra **Classroom** e conecte sua conta de estudante. A agenda agrupa os prazos das turmas ativas e permite filtrar por turma e situação de entrega. Cada atividade mostra as instruções, os materiais e o link original. O botão **Atualizar atividades** sincroniza com o Google. A última sincronização, as notas e as listas pessoais ficam disponíveis no aparelho sem internet.
+
+Em **Minhas notas**, registre o que já fez e o que falta. **Sugerir passos com o Buddy** usa apenas suas notas como entrada do modelo local. Revise e selecione os passos que deseja adicionar. Marcar um passo pessoal como concluído não altera a entrega no Classroom.
+
+### Configuração do OAuth para builds Android
+
+1. No [Google Cloud Console](https://console.cloud.google.com/), habilite a Google Classroom API e configure a tela de consentimento do projeto. Se o app estiver em modo de teste, inclua as contas usadas para testar.
+2. Crie um cliente OAuth do tipo **Android** com o pacote `com.aragao.vab` e o SHA-1 do certificado que assina o APK instalado. Para obter o SHA-1 local, rode `./gradlew :app:signingReport`. Cadastre também o certificado de release ou do Play App Signing para os builds distribuídos. O cliente Android é identificado pelo pacote e pelo certificado.
+3. Configure o consentimento para os escopos `https://www.googleapis.com/auth/classroom.courses.readonly`, `https://www.googleapis.com/auth/classroom.coursework.me.readonly` e `https://www.googleapis.com/auth/classroom.profile.emails`. O e-mail da própria conta identifica a sessão e permite atualizar o token pelo Google Play Services. O VAB não armazena o token de acesso.
+4. Instale o APK em um aparelho com Google Play Services, conecte uma conta matriculada em uma turma ativa e sincronize. Contas escolares podem depender de aprovação do administrador do Google Workspace.
+
+[Autorização no Android](https://developer.android.com/identity/authorization) · [Certificado de assinatura Android](https://developers.google.com/android/guides/client-auth)
+
+## Memória de tarefas e benchmark
+
+O VAB adapta a busca hierárquica do [UniiChat de Victor Taelin](https://github.com/VictorTaelin/uniichat) ao quadro de tarefas. Para cada captura por voz ou texto, busca tarefas abertas e referências nas últimas 64 capturas. O modelo recebe até três trechos relevantes e oito tarefas abertas. A criação manual também busca duplicatas e salva o texto digitado sem chamar o modelo. Ao encontrar várias tarefas compatíveis com uma edição, o VAB pede para escolher antes de salvar a captura. Se uma nova tarefa parecer duplicada, você pode usar a existente ou criar outra. Desfazer uma captura ou limpar a fila também a retira dessa busca. A análise e a busca são locais.
+
+A inferência reserva espaço para o pedido inteiro e para as duas fases de geração. O limite de entrada é de 4.096 tokens, incluindo instruções e memória. Quando a nota ultrapassa esse limite, ela continua na fila com uma mensagem para dividir o texto. O cálculo usa lotes menores durante a leitura do prompt.
+
+Para repetir a comparação em macOS ou Linux, primeiro rode os testes Gradle para baixar as dependências. Use um JDK 17, o GGUF padrão e os binários de host do llama.cpp `b12530`. `LLAMA_DIR` aponta para a pasta com `libllama`, e o código-fonte da versão correspondente deve estar em `third_party/llama.cpp`.
+
+```sh
+scripts/benchmarks/run-task-memory.sh baseline "$MODEL_PATH" "$LLAMA_DIR" "$RESULTS_DIR"
+scripts/benchmarks/run-task-memory.sh candidate "$MODEL_PATH" "$LLAMA_DIR" "$RESULTS_DIR"
+python3 scripts/benchmarks/summarize-task-memory.py "$RESULTS_DIR"
+```
+
+A comparação usa o mesmo modelo, casos, calendário e critérios nos dois builds. Cada caso só passa se o quadro final contiver as mudanças esperadas e nenhuma mudança extra. Os valores em MiB vêm dos buffers de KV cache e de computação informados pelo llama.cpp no host.
+
+Use `VAB_BENCH_FIXTURE=scripts/benchmarks/task-lookup-cases.json` para testar remarcações coloquiais, apelidos e duplicatas. Quando a resposta esperada é uma escolha, o benchmark verifica os IDs oferecidos e exige que o quadro fique igual até o usuário escolher.
+
+Use `VAB_BENCH_FIXTURE=scripts/benchmarks/compact-model-cases.json` para rodar o conjunto de 20 casos em PT-BR com o Qwen2.5 0.5B. Ele também verifica os requisitos salvos nas notas e permite ajustar o horário da captura em cada caso.

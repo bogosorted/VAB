@@ -1,15 +1,22 @@
 package com.aragao.vab.data.queue
 
-import com.aragao.vab.core.ai.GbnfGrammarBuilder
 import com.aragao.vab.core.ai.InferenceCancelledException
 import com.aragao.vab.core.ai.ModelManager
-import com.aragao.vab.core.ai.PromptBuilder
+import com.aragao.vab.core.ai.TaskDecision
+import com.aragao.vab.core.ai.TaskInferenceInput
+import com.aragao.vab.core.ai.TaskMemory
+import com.aragao.vab.core.classroom.ClassroomTodoPrompt
 import com.aragao.vab.core.markdown.BoardPatchEngine
 import com.aragao.vab.core.markdown.BoardRepository
 import com.aragao.vab.core.markdown.DecisionPayload
+import com.aragao.vab.core.markdown.MarkdownBoard
+import com.aragao.vab.core.markdown.MarkdownParser
+import com.aragao.vab.core.markdown.TicketOperation
+import com.aragao.vab.data.settings.VabSettings
 import com.aragao.vab.data.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,8 +28,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 
 data class InvalidInputNotice(
@@ -30,7 +42,8 @@ data class InvalidInputNotice(
     val inputText: String,
     val reason: String,
     val reasoning: String,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val needsTaskChoice: Boolean = false
 )
 
 class QueueOrchestrator(
@@ -116,6 +129,21 @@ class QueueOrchestrator(
         }
     }
 
+    fun enqueueManualNote(sectionName: String, title: String, notes: String) {
+        val cleanTitle = MarkdownParser.sanitizeTicketTitle(title).ifBlank { return }
+        val operation = TicketOperation(
+            op = "create", section = sectionName, title = cleanTitle,
+            notes = notes.replace(Regex("[\\r\\n]+"), " ").trim()
+        )
+        scope.launch {
+            queueDao.insert(QueueItemEntity(
+                inputType = QueueInputType.MANUAL, contentText = cleanTitle,
+                manualOperationJson = json.encodeToString(operation)
+            ))
+            triggerProcessing()
+        }
+    }
+
     fun undoItem(itemId: Long) {
         scope.launch {
             val item = queueDao.getById(itemId) ?: return@launch
@@ -161,7 +189,8 @@ class QueueOrchestrator(
                 QueueStatus.PENDING,
                 QueueStatus.TRANSCRIBING,
                 QueueStatus.DECIDING,
-                QueueStatus.WAITING_EDITOR
+                QueueStatus.WAITING_EDITOR,
+                QueueStatus.WAITING_TASK_CHOICE
             )
             if (cancellable) {
                 queueDao.update(
@@ -211,9 +240,107 @@ class QueueOrchestrator(
         }
     }
 
+    fun chooseTask(itemId: Long, expectedReview: String, targetId: String?) {
+        scope.launch {
+            workerMutex.withLock {
+                val item = queueDao.getById(itemId) ?: return@withLock
+                if (item.status != QueueStatus.WAITING_TASK_CHOICE ||
+                    item.rawDecisionJson != expectedReview || isItemCancelled(itemId)
+                ) return@withLock
+                val selected = json.decodeFromString<TaskDecision>(expectedReview).select(targetId) ?: return@withLock
+                val plan = if (item.inputType == QueueInputType.MANUAL && targetId != null) {
+                    selected.copy(payload = selected.payload.copy(operations = emptyList()))
+                } else {
+                    selected
+                }
+                val board = boardRepository.reloadFromDisk()
+                val markdown = boardRepository.rawMarkdown.value
+                if (markdown != item.previousMarkdownSnapshot || boardRepository.isRawEditorLocked.value) {
+                    retryTaskLookup(item)
+                } else if (plan.reviews.isNotEmpty()) {
+                    queueDao.update(item.copy(rawDecisionJson = json.encodeToString(plan)))
+                } else {
+                    saveTaskDecision(
+                        item, plan, board, markdown, settingsRepository.getSnapshot(), captureTime(item),
+                        item.reasoningText, json.encodeToString(plan.payload)
+                    )
+                }
+            }
+            triggerProcessing()
+        }
+    }
+
+    private fun captureTime(item: QueueItemEntity): LocalDateTime =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(item.createdAtEpochMs), ZoneId.systemDefault())
+
+    private suspend fun retryTaskLookup(item: QueueItemEntity) {
+        queueDao.update(item.copy(
+            status = if (boardRepository.isRawEditorLocked.value) QueueStatus.WAITING_EDITOR else QueueStatus.PENDING,
+            appliedSummary = "",
+            rawDecisionJson = "",
+            previousMarkdownSnapshot = null
+        ))
+    }
+
+    private suspend fun saveTaskDecision(
+        item: QueueItemEntity,
+        plan: TaskDecision,
+        board: MarkdownBoard,
+        markdown: String,
+        settings: VabSettings,
+        now: LocalDateTime,
+        reasoning: String,
+        rawJson: String
+    ) {
+        if (isItemCancelled(item.id)) {
+            markItemCancelled(item)
+            return
+        }
+        val rawInput = if (item.inputType == QueueInputType.MANUAL) "" else item.contentText
+        val outcome = TaskInferenceInput.applyDecision(
+            board, plan, settings.sections, rawInput, now.toLocalDate(), now.toLocalTime()
+        )
+        if (!boardRepository.saveBoardIfCurrent(board, markdown, outcome.updatedBoard)) {
+            retryTaskLookup(item)
+            return
+        }
+        val (addedMemory, updatedMemories) = BoardPatchEngine.mergeDurableMemory(
+            settings.buddyMemories, plan.payload.memory_update, item.contentText
+        )
+        if (addedMemory != null) {
+            settingsRepository.updateBuddyMemories(updatedMemories)
+            _latestMemoryNotice.value = addedMemory
+        }
+        queueDao.update(item.copy(
+            status = QueueStatus.APPLIED,
+            validationStatus = "VALIDO",
+            reasoningText = reasoning,
+            invalidReason = "",
+            rawDecisionJson = rawJson,
+            appliedSummary = outcome.appliedDescriptions.joinToString(" • ").ifBlank { "Nenhuma alteração necessária" },
+            previousMarkdownSnapshot = markdown.takeIf { outcome.updatedBoard != board },
+            errorMessage = null
+        ))
+        _lastCelebrationTimestamp.value = System.currentTimeMillis()
+    }
+
+    private suspend fun requestTaskChoice(item: QueueItemEntity, plan: TaskDecision, markdown: String, reasoning: String) {
+        val message = "Abra o VAB para escolher qual tarefa usar."
+        queueDao.update(item.copy(
+            status = QueueStatus.WAITING_TASK_CHOICE,
+            rawDecisionJson = json.encodeToString(plan),
+            previousMarkdownSnapshot = markdown,
+            appliedSummary = message,
+            reasoningText = reasoning,
+            errorMessage = null
+        ))
+        _invalidEvents.tryEmit(InvalidInputNotice(
+            item.id, item.contentText, message, reasoning, needsTaskChoice = true
+        ))
+    }
+
     fun triggerProcessing() {
         scope.launch {
-            if (workerMutex.isLocked) return@launch
             workerMutex.withLock {
                 try {
                     processLoop()
@@ -223,6 +350,20 @@ class QueueOrchestrator(
                     }
                 }
             }
+        }
+    }
+
+    internal suspend fun suggestClassroomTodos(notes: String): List<String> = workerMutex.withLock {
+        try {
+            val result = modelManager.decideWithSlmAndScheduleUnload(
+                systemPrompt = ClassroomTodoPrompt.SYSTEM,
+                userPrompt = ClassroomTodoPrompt.userPrompt(notes),
+                gbnfGrammar = ClassroomTodoPrompt.grammar,
+                customSlmPath = settingsRepository.getSnapshot().customSlmModelPath
+            )
+            ClassroomTodoPrompt.parse(result.getOrThrow())
+        } finally {
+            withContext(NonCancellable) { modelManager.forceReleaseAllRam() }
         }
     }
 
@@ -341,26 +482,31 @@ class QueueOrchestrator(
                 val currentBoard = boardRepository.reloadFromDisk()
                 val previousMdSnapshot = boardRepository.rawMarkdown.first()
 
-                val sectionNames = latestSettings.sections.map { it.name }
-                val openIds = if (PromptBuilder.isExistingTicketEditOrCompleteIntent(item.contentText)) {
-                    currentBoard.openTicketsWithSection().map { it.second.id }
-                } else {
-                    emptyList()
+                val now = captureTime(item)
+                val history = queueDao.recentTaskMemory(TaskMemory.HISTORY_LIMIT).asReversed()
+                if (item.inputType == QueueInputType.MANUAL) {
+                    val rawOperation = checkNotNull(item.manualOperationJson)
+                    val operation = json.decodeFromString<TicketOperation>(rawOperation)
+                    val plan = TaskInferenceInput.manualCreate(operation, currentBoard, history)
+                    if (isItemCancelled(item.id)) {
+                        markItemCancelled(item)
+                    } else if (plan.reviews.isNotEmpty()) {
+                        requestTaskChoice(item, plan, previousMdSnapshot, "")
+                    } else {
+                        saveTaskDecision(item, plan, currentBoard, previousMdSnapshot, latestSettings, now, "", rawOperation)
+                    }
+                    madeProgress = true
+                    continue
                 }
-                val effectiveInputForPrompt = BoardPatchEngine.stripCancelledSelfCorrection(item.contentText)
-
-                val gbnf = GbnfGrammarBuilder.build(
-                    sectionNames = sectionNames,
-                    openTicketIds = openIds
-                )
-                val sysPrompt = PromptBuilder.buildSystemPrompt(
+                val inference = TaskInferenceInput.prepare(
+                    input = item.contentText,
+                    board = currentBoard,
                     sections = latestSettings.sections,
-                    userPersonalContext = latestSettings.personalContext,
-                    buddyMemories = latestSettings.buddyMemories
-                )
-                val usrPrompt = PromptBuilder.buildUserPrompt(
-                    userInputText = effectiveInputForPrompt,
-                    board = currentBoard
+                    personal = latestSettings.personalContext,
+                    memories = latestSettings.buddyMemories,
+                    history = history,
+                    today = now.toLocalDate(),
+                    now = now.toLocalTime()
                 )
 
                 _liveThinking.value = item.id to ""
@@ -368,9 +514,9 @@ class QueueOrchestrator(
                 var hasStreamedPhase1Think = false
                 val slmResult = try {
                     modelManager.decideWithSlmAndScheduleUnload(
-                        systemPrompt = sysPrompt,
-                        userPrompt = usrPrompt,
-                        gbnfGrammar = gbnf,
+                        systemPrompt = inference.system,
+                        userPrompt = inference.user,
+                        gbnfGrammar = inference.grammar,
                         customSlmPath = latestSettings.customSlmModelPath,
                         onPartialJson = { partialJson ->
                             if (cancelledIds.contains(item.id)) return@decideWithSlmAndScheduleUnload
@@ -410,11 +556,11 @@ class QueueOrchestrator(
                         }
                         parsed.fold(
                             onSuccess = { rawPayload ->
-                                val payload = BoardPatchEngine.rescueFalseInvalidIfNeeded(
-                                    userInput = item.contentText,
-                                    decision = rawPayload,
-                                    configuredSections = latestSettings.sections
+                                val plan = TaskInferenceInput.resolveDecision(
+                                    item.contentText, currentBoard, latestSettings.sections, now.toLocalDate(),
+                                    rawPayload, history
                                 )
+                                val payload = plan.payload
                                 val effectiveReasoning = thinkTrace.ifBlank { payload.reasoning.trim() }
                                 if (isItemCancelled(item.id)) {
                                     markItemCancelled(item)
@@ -444,40 +590,14 @@ class QueueOrchestrator(
                                     _latestInvalidNotice.value = notice
                                     _invalidEvents.tryEmit(notice)
                                     madeProgress = true
+                                } else if (plan.reviews.isNotEmpty()) {
+                                    requestTaskChoice(item, plan, previousMdSnapshot, effectiveReasoning)
+                                    madeProgress = true
                                 } else {
-                                    val (addedMemory, updatedMemories) = BoardPatchEngine.mergeDurableMemory(
-                                        existingMemories = latestSettings.buddyMemories,
-                                        candidateFact = payload.memory_update,
-                                        rawUserInput = item.contentText
+                                    saveTaskDecision(
+                                        item, plan, currentBoard, previousMdSnapshot, latestSettings, now,
+                                        effectiveReasoning, rawJson
                                     )
-                                    if (addedMemory != null) {
-                                        settingsRepository.updateBuddyMemories(updatedMemories)
-                                        _latestMemoryNotice.value = addedMemory
-                                    }
-
-                                    val outcome = BoardPatchEngine.applyDecision(
-                                        board = currentBoard,
-                                        decision = payload,
-                                        configuredSections = latestSettings.sections,
-                                        rawUserInput = item.contentText
-                                    )
-                                    boardRepository.saveBoard(outcome.updatedBoard)
-                                    val summary = outcome.appliedDescriptions.joinToString(" • ")
-                                        .ifBlank { "Nenhuma alteração necessária" }
-
-                                    queueDao.update(
-                                        item.copy(
-                                            status = QueueStatus.APPLIED,
-                                            validationStatus = "VALIDO",
-                                            reasoningText = effectiveReasoning,
-                                            invalidReason = "",
-                                            rawDecisionJson = rawJson,
-                                            appliedSummary = summary,
-                                            previousMarkdownSnapshot = previousMdSnapshot,
-                                            errorMessage = null
-                                        )
-                                    )
-                                    _lastCelebrationTimestamp.value = System.currentTimeMillis()
                                     madeProgress = true
                                 }
                             },

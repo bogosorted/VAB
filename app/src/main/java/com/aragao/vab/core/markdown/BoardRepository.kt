@@ -105,16 +105,32 @@ class BoardRepository(
     }
 
     suspend fun saveBoard(updatedBoard: MarkdownBoard, sortTickets: Boolean = true): String = fileMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val settings = settingsRepository.getSnapshot()
-            val serialized = MarkdownParser.serialize(updatedBoard, sortTickets = sortTickets)
-            internalBoardFile.writeText(serialized)
-            settings.externalSafTreeUri?.let { writeExternalSafFile(it, serialized) }
+        writeBoard(updatedBoard, sortTickets)
+    }
 
-            _rawMarkdown.value = serialized
-            _board.value = MarkdownParser.parse(serialized, settings.sections.map { it.name })
-            serialized
+    suspend fun saveBoardIfCurrent(
+        expectedBoard: MarkdownBoard, expectedMarkdown: String, updatedBoard: MarkdownBoard
+    ): Boolean = fileMutex.withLock {
+        if (_isRawEditorLocked.value || _rawMarkdown.value != expectedMarkdown || _board.value != expectedBoard) {
+            return@withLock false
         }
+        if (updatedBoard != expectedBoard) {
+            val external = settingsRepository.getSnapshot().externalSafTreeUri?.let { readExternalSafFile(it) }
+            if (!external.isNullOrBlank() && external != expectedMarkdown) return@withLock false
+            writeBoard(updatedBoard, sortTickets = true)
+        }
+        true
+    }
+
+    private suspend fun writeBoard(updatedBoard: MarkdownBoard, sortTickets: Boolean): String = withContext(Dispatchers.IO) {
+        val settings = settingsRepository.getSnapshot()
+        val serialized = MarkdownParser.serialize(updatedBoard, sortTickets = sortTickets)
+        internalBoardFile.writeText(serialized)
+        settings.externalSafTreeUri?.let { writeExternalSafFile(it, serialized) }
+
+        _rawMarkdown.value = serialized
+        _board.value = MarkdownParser.parse(serialized, settings.sections.map { it.name })
+        serialized
     }
 
     suspend fun toggleTicketCompleted(ticketId: String) {
@@ -158,40 +174,6 @@ class BoardRepository(
                 }
             }
             sec.copy(tickets = MarkdownParser.sortSectionTickets(updatedTickets))
-        }
-        saveBoard(current.copy(sections = updatedSections))
-    }
-
-    suspend fun createManualNote(sectionName: String, title: String, notes: String = "") {
-        val cleanTitle = MarkdownParser.sanitizeTicketTitle(title).ifBlank { return }
-        val cleanNotes = notes.replace(Regex("[\r\n]+"), " ").trim()
-        val current = _board.value
-        val existingIds = current.sections.flatMap { it.tickets }.map { it.id }.toSet()
-        var candidateId: String
-        do {
-            candidateId = "t_" + java.util.UUID.randomUUID().toString().replace("-", "").take(4)
-        } while (candidateId in existingIds)
-
-        val newTicket = Ticket(
-            id = candidateId,
-            title = cleanTitle,
-            priority = Priority.P2,
-            completed = false,
-            deadline = null,
-            time = null,
-            reminderHours = 0,
-            notes = cleanNotes
-        )
-        val updatedSections = if (current.sections.any { it.name.equals(sectionName, ignoreCase = true) }) {
-            current.sections.map { sec ->
-                if (sec.name.equals(sectionName, ignoreCase = true)) {
-                    sec.copy(tickets = MarkdownParser.sortSectionTickets(listOf(newTicket) + sec.tickets))
-                } else {
-                    sec
-                }
-            }
-        } else {
-            listOf(BoardSection(name = sectionName, tickets = listOf(newTicket))) + current.sections
         }
         saveBoard(current.copy(sections = updatedSections))
     }

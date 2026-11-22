@@ -292,6 +292,7 @@ private fun QueueItemCard(
         QueueStatus.TRANSCRIBING -> Triple("OUVINDO ÁUDIO", colors.deepCyanText, colors.deepCyanSoft)
         QueueStatus.DECIDING -> Triple("PENSANDO", colors.deepCyanText, colors.deepCyanSoft)
         QueueStatus.WAITING_EDITOR -> Triple("AGUARDANDO .MD", colors.clayOrangeText, colors.clayOrangeSoft)
+        QueueStatus.WAITING_TASK_CHOICE -> Triple("AGUARDANDO ESCOLHA", colors.clayOrangeText, colors.clayOrangeSoft)
         QueueStatus.APPLIED -> Triple("ANOTADO", colors.deepCyanText, colors.deepCyanSoft)
         QueueStatus.INVALID -> Triple("PULADO", colors.alertCrimson, colors.alertCrimsonSoft)
         QueueStatus.UNDONE -> Triple("DESFEITO", colors.inkMuted, colors.mutedSurface)

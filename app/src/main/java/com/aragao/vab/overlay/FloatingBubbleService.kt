@@ -212,7 +212,7 @@ class FloatingBubbleService : LifecycleService() {
                 vibrateShort(65L)
                 Toast.makeText(
                     this@FloatingBubbleService,
-                    "VAB pulou: ${notice.reason}",
+                    if (notice.needsTaskChoice) notice.reason else "VAB pulou: ${notice.reason}",
                     Toast.LENGTH_LONG
                 ).show()
 
@@ -224,7 +224,7 @@ class FloatingBubbleService : LifecycleService() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
                 val alert = NotificationCompat.Builder(this@FloatingBubbleService, CHANNEL_ID)
-                    .setContentTitle("Nenhuma tarefa encontrada")
+                    .setContentTitle(if (notice.needsTaskChoice) "Escolha uma tarefa no VAB" else "Nenhuma tarefa encontrada")
                     .setContentText(notice.reason)
                     .setStyle(NotificationCompat.BigTextStyle().bigText("\"${notice.inputText}\"\n${notice.reason}"))
                     .setSmallIcon(android.R.drawable.ic_dialog_alert)

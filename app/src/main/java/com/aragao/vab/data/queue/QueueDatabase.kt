@@ -19,6 +19,7 @@ object QueueStatus {
     const val TRANSCRIBING = "TRANSCRIBING"
     const val DECIDING = "DECIDING"
     const val WAITING_EDITOR = "WAITING_EDITOR"
+    const val WAITING_TASK_CHOICE = "WAITING_TASK_CHOICE"
     const val APPLIED = "APPLIED"
     const val INVALID = "INVALID"
     const val UNDONE = "UNDONE"
@@ -29,6 +30,7 @@ object QueueStatus {
 object QueueInputType {
     const val AUDIO = "AUDIO"
     const val TEXT = "TEXT"
+    const val MANUAL = "MANUAL"
 }
 
 @Entity(tableName = "queue_items")
@@ -46,7 +48,8 @@ data class QueueItemEntity(
     val errorMessage: String? = null,
     val validationStatus: String = "",
     val reasoningText: String = "",
-    val invalidReason: String = ""
+    val invalidReason: String = "",
+    val manualOperationJson: String? = null
 )
 
 @Dao
@@ -64,6 +67,12 @@ interface QueueDao {
     )
     suspend fun getProcessableItems(): List<QueueItemEntity>
 
+    @Query(
+        "SELECT substr(appliedSummary, 1, 600) || char(10) || substr(contentText, 1, 6000) FROM queue_items " +
+            "WHERE status = 'APPLIED' AND appliedSummary != '' ORDER BY id DESC LIMIT :limit"
+    )
+    suspend fun recentTaskMemory(limit: Int): List<String>
+
     @Query("SELECT * FROM queue_items WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): QueueItemEntity?
 
@@ -80,7 +89,7 @@ interface QueueDao {
     suspend fun recoverInterruptedItems()
 }
 
-@Database(entities = [QueueItemEntity::class], version = 2, exportSchema = false)
+@Database(entities = [QueueItemEntity::class], version = 3, exportSchema = false)
 abstract class QueueDatabase : RoomDatabase() {
     abstract fun queueDao(): QueueDao
 
@@ -96,6 +105,12 @@ abstract class QueueDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE queue_items ADD COLUMN manualOperationJson TEXT")
+            }
+        }
+
         fun getInstance(context: Context): QueueDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -103,7 +118,7 @@ abstract class QueueDatabase : RoomDatabase() {
                     QueueDatabase::class.java,
                     "vab_queue.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

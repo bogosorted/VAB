@@ -37,7 +37,7 @@ android {
 
     androidResources {
         noCompress += listOf("gguf", "bin")
-        // Completo (demoBundled) empacota o Qwen 2.5 1.5B e usa Google SpeechRecognizer nativo por padrão (sem Whisper 253MB)
+        // Completo (demoBundled) empacota o Qwen2.5 0.5B e usa o SpeechRecognizer nativo por padrão.
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!*whisper-default.bin"
     }
 
@@ -86,10 +86,12 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

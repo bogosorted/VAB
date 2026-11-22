@@ -1,0 +1,84 @@
+[
+  {
+    "id": "recall-colloquial",
+    "category": "recall",
+    "input": "Joga a revisão da apresentação do projeto Jacarandá pra quinta às 14h.",
+    "distractors": 48,
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_final",
+          "title": "Revisar apresentação final"
+        },
+        {
+          "id": "t_seminario",
+          "title": "Revisar apresentação do seminário"
+        }
+      ]
+    },
+    "history": [
+      "Criado [P2] \"Revisar apresentação final\" em Faculdade (t_final)\nEssa apresentação é para o projeto Jacarandá.",
+      "Criado [P2] \"Revisar apresentação do seminário\" em Faculdade (t_seminario)\nEssa apresentação é para o projeto Ipê."
+    ],
+    "expected": [
+      {
+        "words": [
+          "apresentação"
+        ],
+        "section": "Faculdade",
+        "action": "update",
+        "id": "t_final",
+        "due": "2026-11-26",
+        "time": "14:00"
+      }
+    ]
+  },
+  {
+    "id": "lookup-ambiguous",
+    "category": "recall",
+    "input": "Passa a revisão da apresentação pra quinta às 14h.",
+    "distractors": 48,
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_final",
+          "title": "Revisar apresentação final"
+        },
+        {
+          "id": "t_seminario",
+          "title": "Revisar apresentação do seminário"
+        }
+      ]
+    },
+    "history": [
+      "Criado [P2] \"Revisar apresentação final\" em Faculdade (t_final)\nEssa apresentação é para o projeto Jacarandá.",
+      "Criado [P2] \"Revisar apresentação do seminário\" em Faculdade (t_seminario)\nEssa apresentação é para o projeto Ipê."
+    ],
+    "expected": [],
+    "expectedChoices": [
+      [
+        "t_final",
+        "t_seminario"
+      ]
+    ]
+  },
+  {
+    "id": "lookup-duplicate",
+    "category": "organization",
+    "input": "Preciso levar o gato ao veterinário amanhã às 9h.",
+    "board": {
+      "Geral": [
+        {
+          "id": "t_gato",
+          "title": "Levar o gato ao veterinário"
+        }
+      ]
+    },
+    "expected": [],
+    "expectedChoices": [
+      [
+        "t_gato"
+      ]
+    ]
+  }
+]

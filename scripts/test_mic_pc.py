@@ -31,8 +31,7 @@ DEFAULT_WHISPER_MODEL = os.path.join(REPO_ROOT, "app/src/demoBundled/assets/mode
 LIVE_PREVIEW_MODEL = "/tmp/bench-models/ggml-tiny-q5_1.bin"
 QWEN_MODEL_CANDIDATES = [
     "/tmp/bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-    os.path.join(REPO_ROOT, "app/src/demoBundled/assets/models/qwen-1.5b.gguf"),
-    os.path.join(REPO_ROOT, "app/src/demoBundled/assets/models/qwen-default.gguf"),
+    os.path.join(REPO_ROOT, "app/src/demoBundled/assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"),
 ]
 WHISPER_CLI_CANDIDATES = [
     "/tmp/whisper-build/bin/whisper-cli",

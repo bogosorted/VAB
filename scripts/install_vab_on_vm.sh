@@ -4,8 +4,8 @@ set -euo pipefail
 ADB="/home/aragao/Android/Sdk/platform-tools/adb"
 APK="/home/aragao/VAB/app/build/outputs/apk/devSlim/debug/app-devSlim-debug.apk"
 WHISPER_SRC="/home/aragao/VAB/app/src/demoBundled/assets/models/whisper-default.bin"
-QWEN_SRC="/home/aragao/VAB/app/src/demoBundled/assets/models/qwen-default.gguf"
-[ -f "$QWEN_SRC" ] && [ "$(stat -c%s "$QWEN_SRC" 2>/dev/null || echo 0)" -gt 900000000 ] || QWEN_SRC="/tmp/bench-models/Qwen3-1.7B-Q4_K_M.gguf"
+QWEN_SRC="/home/aragao/VAB/app/src/demoBundled/assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+[ -f "$QWEN_SRC" ] && [ "$(stat -c%s "$QWEN_SRC" 2>/dev/null || echo 0)" -eq 491400032 ] || QWEN_SRC="/tmp/bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
 
 echo "⏳ Aguardando Android VM responder no ADB..."
 "$ADB" wait-for-device
@@ -26,13 +26,12 @@ MODEL_DIR="/sdcard/Android/data/com.aragao.vab/files/models"
 
 if [ -f "$QWEN_SRC" ]; then
   LOCAL_SZ=$(stat -c%s "$QWEN_SRC")
-  REMOTE_SZ=$("$ADB" shell stat -c%s "$MODEL_DIR/qwen3-1.7b-q4_k_m.gguf" 2>/dev/null | tr -d '\r' || echo 0)
-  "$ADB" shell rm -f "$MODEL_DIR/qwen-1.5b-q4_k_m.gguf" "$MODEL_DIR/qwen-default.gguf" "$MODEL_DIR/whisper-small-q8_0.bin" 2>/dev/null || true
+  REMOTE_SZ=$("$ADB" shell stat -c%s "$MODEL_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf" 2>/dev/null | tr -d '\r' || echo 0)
   if [ "$REMOTE_SZ" != "$LOCAL_SZ" ]; then
-    echo "🧠 Enviando Qwen3 1.7B para a VM..."
-    "$ADB" push "$QWEN_SRC" "$MODEL_DIR/qwen3-1.7b-q4_k_m.gguf"
+    echo "🧠 Enviando Qwen2.5 0.5B para a VM..."
+    "$ADB" push "$QWEN_SRC" "$MODEL_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf"
   else
-    echo "✅ Qwen3 1.7B já presente na VM."
+    echo "✅ Qwen2.5 0.5B já presente na VM."
   fi
 fi
 

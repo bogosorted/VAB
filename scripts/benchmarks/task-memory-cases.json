@@ -1,0 +1,649 @@
+[
+  {
+    "id": "long-01",
+    "category": "long",
+    "input": "Preciso organizar a semana. Hoje às 19h vou pagar a conta de internet. Amanhã às 10h preciso ir ao dentista. Na terça às 14h vou entregar o relatório de Física da faculdade. Na sexta às 9h tenho prova de Cálculo.",
+    "expected": [
+      {
+        "words": [
+          "pag",
+          "internet"
+        ],
+        "section": "Geral",
+        "due": "2026-11-21",
+        "time": "19:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "dentista"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "10:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "relatório",
+          "física"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-24",
+        "time": "14:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "prova",
+          "cálculo"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-27",
+        "time": "09:00",
+        "action": "create",
+        "id": null
+      }
+    ],
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "long-02",
+    "category": "long",
+    "input": "Amanhã às 11h preciso renovar a receita médica. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário. Estou mandando a nota de um lugar barulhento. O ônibus demorou e veio muito cheio. O trânsito estava lento, tinha muita gente na rua e o dia ficou nublado. Isso é só contexto da gravação e não precisa entrar no fichário.  Na segunda às 9h tenho prova de Estatística na faculdade. Na quarta às 18h preciso buscar a encomenda na portaria.",
+    "expected": [
+      {
+        "words": [
+          "receita"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "11:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "prova",
+          "estatística"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-23",
+        "time": "09:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "encomenda"
+        ],
+        "section": "Geral",
+        "due": "2026-11-25",
+        "time": "18:00",
+        "action": "create",
+        "id": null
+      }
+    ],
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "long-03",
+    "category": "long",
+    "input": "Na segunda às 8h preciso enviar a lista de Cálculo para a faculdade. Na terça às 12h vou buscar o passaporte. Na quarta às 15h tenho seminário de Química na faculdade. Na sexta às 17h preciso comprar ração para o gato. Também quero levar o casaco para a costureira, sem prazo.",
+    "expected": [
+      {
+        "words": [
+          "lista",
+          "cálculo"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-23",
+        "time": "08:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "passaporte"
+        ],
+        "section": "Geral",
+        "due": "2026-11-24",
+        "time": "12:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "seminário",
+          "química"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-25",
+        "time": "15:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "ração"
+        ],
+        "section": "Geral",
+        "due": "2026-11-27",
+        "time": "17:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "costureira"
+        ],
+        "section": "Geral",
+        "due": null,
+        "time": null,
+        "action": "create",
+        "id": null
+      }
+    ],
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "long-04",
+    "category": "long",
+    "input": "Amanhã às 9h preciso vacinar o cachorro. Na terça às 14h preciso apresentar o projeto de Redes na faculdade. Na quarta às 11h tenho consulta com o oftalmologista. Na sexta às 18h vou retirar a bicicleta da oficina.",
+    "expected": [
+      {
+        "words": [
+          "vacin",
+          "cachorro"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "09:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "projeto",
+          "redes"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-24",
+        "time": "14:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "oftalmologista"
+        ],
+        "section": "Geral",
+        "due": "2026-11-25",
+        "time": "11:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "bicicleta"
+        ],
+        "section": "Geral",
+        "due": "2026-11-27",
+        "time": "18:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "correction-01",
+    "category": "correction",
+    "input": "Tenho que entregar o relatório de Física da faculdade até 8 PM, não, não, até 9 PM.",
+    "expected": [
+      {
+        "words": [
+          "relatório",
+          "física"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-21",
+        "time": "21:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "correction-02",
+    "category": "correction",
+    "input": "Preciso buscar a encomenda às 20h, não, às 21h.",
+    "expected": [
+      {
+        "words": [
+          "encomenda"
+        ],
+        "section": "Geral",
+        "due": "2026-11-21",
+        "time": "21:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "correction-03",
+    "category": "correction",
+    "input": "Me lembra de ir ao dentista amanhã às 14h, na verdade na terça-feira.",
+    "expected": [
+      {
+        "words": [
+          "dentista"
+        ],
+        "section": "Geral",
+        "due": "2026-11-24",
+        "time": "14:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "correction-04",
+    "category": "correction",
+    "input": "Tenho que devolver o livro na biblioteca da faculdade às 18h, pera não, às 19h, corrigindo, às 21h.",
+    "expected": [
+      {
+        "words": [
+          "livro",
+          "biblioteca"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-21",
+        "time": "21:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "correction-05",
+    "category": "correction",
+    "input": "Hoje às 18h vou pagar o condomínio. Amanhã às 8h tenho prova de Cálculo na faculdade, na verdade às 9h.",
+    "expected": [
+      {
+        "words": [
+          "condomínio"
+        ],
+        "section": "Geral",
+        "due": "2026-11-21",
+        "time": "18:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "prova",
+          "cálculo"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-22",
+        "time": "09:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "organization-01",
+    "category": "organization",
+    "input": "Já terminei o relatório de termodinâmica. Também preciso marcar consulta com o cardiologista.",
+    "expected": [
+      {
+        "words": [
+          "relatório",
+          "termodinâmica"
+        ],
+        "section": "Faculdade",
+        "due": null,
+        "time": null,
+        "action": "complete",
+        "id": "t_rel"
+      },
+      {
+        "words": [
+          "cardiologista"
+        ],
+        "section": "Geral",
+        "due": null,
+        "time": null,
+        "action": "create",
+        "id": null
+      }
+    ],
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_rel",
+          "title": "Entregar relatório de termodinâmica"
+        },
+        {
+          "id": "t_lab",
+          "title": "Revisar relatório de Química"
+        }
+      ]
+    },
+    "distractors": 65,
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "organization-02",
+    "category": "organization",
+    "input": "Adia a consulta do dentista para terça às 16h, e também preciso comprar um carregador novo.",
+    "expected": [
+      {
+        "words": [
+          "dentista"
+        ],
+        "section": "Geral",
+        "due": "2026-11-24",
+        "time": "16:00",
+        "action": "update",
+        "id": "t_dent"
+      },
+      {
+        "words": [
+          "carregador"
+        ],
+        "section": "Geral",
+        "due": null,
+        "time": null,
+        "action": "create",
+        "id": null
+      }
+    ],
+    "board": {
+      "Geral": [
+        {
+          "id": "t_dent",
+          "title": "Consulta do dentista",
+          "deadline": "2026-11-22",
+          "time": "11:00"
+        }
+      ],
+      "Faculdade": [
+        {
+          "id": "t_prova",
+          "title": "Revisar para prova de Bioquímica"
+        }
+      ]
+    },
+    "distractors": 65,
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "organization-03",
+    "category": "organization",
+    "input": "Preciso enviar o relatório de Biologia da faculdade amanhã às 18h. O gráfico e as referências bibliográficas fazem parte do mesmo relatório.",
+    "expected": [
+      {
+        "words": [
+          "relatório",
+          "biologia"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-22",
+        "time": "18:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "organization-04",
+    "category": "organization",
+    "input": "Preciso comprar arroz e feijão no mercado amanhã às 11h. Também tenho que devolver o roteador emprestado na terça às 19h.",
+    "expected": [
+      {
+        "words": [
+          "arroz",
+          "feijão"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "11:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "roteador"
+        ],
+        "section": "Geral",
+        "due": "2026-11-24",
+        "time": "19:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "organization-05",
+    "category": "organization",
+    "input": "Alô teste de som um dois três.",
+    "expected": [],
+    "invalid": true
+  },
+  {
+    "id": "organization-06",
+    "category": "organization",
+    "input": "Quero anotar uma prova de Química na faculdade na sexta às 9h.",
+    "expected": [
+      {
+        "words": [
+          "prova",
+          "química"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-27",
+        "time": "09:00",
+        "action": "create",
+        "id": null
+      }
+    ],
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_sim",
+          "title": "Simulado de Química para segunda"
+        }
+      ]
+    },
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  },
+  {
+    "id": "organization-07",
+    "category": "organization",
+    "input": "Remarcar a revisão da apresentação que chamei de projeto Ícaro para sexta às 14h.",
+    "expected": [
+      {
+        "words": [
+          "revisão",
+          "apresentação"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-27",
+        "time": "14:00",
+        "action": "update",
+        "id": "t_icar"
+      }
+    ],
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_icar",
+          "title": "Revisão da apresentação"
+        },
+        {
+          "id": "t_out",
+          "title": "Revisão da apresentação de Redes"
+        }
+      ]
+    },
+    "history": [
+      "Criado [P2] \"Revisão da apresentação\" em Faculdade (t_icar). Pedido: marque uma revisão para a apresentação do projeto Ícaro.",
+      "Criado [P2] \"Revisão da apresentação de Redes\" em Faculdade (t_out)"
+    ],
+    "distractors": 52,
+    "memories": [
+      "Você joga vôlei com o pessoal do bairro aos sábados pela manhã quando consegue.",
+      "Você mora em São Paulo e costuma usar metrô para se deslocar pela cidade.",
+      "Você adotou um gato de pelo preto chamado Pingo há dois anos.",
+      "Você gosta de fazer trilhas e fotografar pássaros durante as férias.",
+      "Você trabalha como designer freelancer para clientes de diferentes cidades.",
+      "Você tem alergia a camarão e prefere receitas vegetarianas durante a semana.",
+      "Você toca guitarra e gosta de praticar músicas de rock brasileiro.",
+      "Você cresceu no interior e visita seus avós nas datas importantes.",
+      "Você participa de um clube de cinema que se reúne uma vez por mês.",
+      "Você estuda japonês no seu tempo livre e gosta de anotar as palavras novas.",
+      "Você prefere usar um caderno de papel para rascunhar ideias de presentes.",
+      "Você tem uma bicicleta verde que usa para passeios no fim de semana.",
+      "Você acompanha jogos da seleção e gosta de conversar sobre vôlei.",
+      "Você coleciona cartões postais e gosta de museus de ciências.",
+      "Você aprendeu a cozinhar com a sua avó e costuma testar receitas novas.",
+      "Você está estudando Engenharia na faculdade e precisa conciliar as disciplinas.",
+      "Você costuma criar uma lista de compras antes de ir ao supermercado.",
+      "Você gosta de ler romances longos em português e inglês.",
+      "Você tem um cachorro chamado Zeca que mora com sua família.",
+      "Você baixa podcasts para ouvir durante as viagens mais longas."
+    ]
+  }
+]

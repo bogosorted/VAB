@@ -43,9 +43,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -65,6 +67,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -129,6 +132,7 @@ fun BoardScreen(
     onDismissInvalidNotice: () -> Unit,
     onDismissMemoryNotice: () -> Unit,
     onOpenTopDrawer: (openQueueTabFirst: Boolean) -> Unit,
+    onOpenClassroom: () -> Unit,
     onToggleTicket: (String) -> Unit,
     onDeleteTicket: (String) -> Unit,
     onUpdateTicketInline: (String, String, String, Priority?) -> Unit,
@@ -148,9 +152,9 @@ fun BoardScreen(
     val colors = VabTheme.colors
     var isRawMode by remember { mutableStateOf(false) }
     var draftMarkdown by remember { mutableStateOf(rawMarkdown) }
-    var quickInput by remember { mutableStateOf("") }
+    var quickInput by rememberSaveable { mutableStateOf("") }
     var showDecisionBanner by remember { mutableStateOf(false) }
-    var selectedSectionName by remember { mutableStateOf("Geral") }
+    var selectedSectionName by rememberSaveable { mutableStateOf("Geral") }
     var showAddTabDialog by remember { mutableStateOf(false) }
     var newTabName by remember { mutableStateOf("") }
     var newTabHint by remember { mutableStateOf("") }
@@ -538,6 +542,18 @@ fun BoardScreen(
 
                 // Abas Quadradas em Largura Total
                 if (!isRawMode) {
+                    Button(
+                        onClick = onOpenClassroom,
+                        enabled = !isRecordingVoice,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.deepCyan, contentColor = Color.White)
+                    ) {
+                        Icon(Icons.Filled.School, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Google Classroom", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

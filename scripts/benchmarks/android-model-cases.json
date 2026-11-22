@@ -1,0 +1,136 @@
+[
+  {
+    "id": "phone-long",
+    "category": "long",
+    "input": "Amanhã às 8h preciso levar o gato ao veterinário. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. A gravação está longa porque estou no transporte. A pessoa ao lado está conversando, o motorista mudou a rota e o barulho da rua às vezes cobre minha voz. Essa explicação é sobre o áudio e serve só como contexto da conversa. Na terça às 14h preciso entregar o trabalho de Banco de Dados da faculdade. O diagrama e as consultas SQL fazem parte do mesmo trabalho. Na sexta às 17h vou buscar os óculos na ótica.",
+    "expected": [
+      {
+        "words": [
+          "gato",
+          "veterinário"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "08:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "banco",
+          "dados"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-24",
+        "time": "14:00",
+        "action": "create",
+        "id": null
+      },
+      {
+        "words": [
+          "óculos",
+          "ótica"
+        ],
+        "section": "Geral",
+        "due": "2026-11-27",
+        "time": "17:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "phone-correction",
+    "category": "correction",
+    "input": "Preciso entregar a ficha de estágio da faculdade hoje até 8 PM, não, não, até 9 PM.",
+    "expected": [
+      {
+        "words": [
+          "ficha",
+          "estágio"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-21",
+        "time": "21:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "phone-mixed",
+    "category": "organization",
+    "input": "Já terminei o fichamento de Sociologia. Também preciso comprar banana e maçã no mercado amanhã às 10h.",
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_soc",
+          "title": "Entregar fichamento de Sociologia"
+        },
+        {
+          "id": "t_lit",
+          "title": "Entregar fichamento de Literatura"
+        }
+      ]
+    },
+    "expected": [
+      {
+        "words": [
+          "fichamento",
+          "sociologia"
+        ],
+        "section": "Faculdade",
+        "due": null,
+        "time": null,
+        "action": "complete",
+        "id": "t_soc"
+      },
+      {
+        "words": [
+          "banana",
+          "maçã"
+        ],
+        "section": "Geral",
+        "due": "2026-11-22",
+        "time": "10:00",
+        "action": "create",
+        "id": null
+      }
+    ]
+  },
+  {
+    "id": "phone-recall",
+    "category": "organization",
+    "input": "Remarcar a revisão do pôster do projeto Marfim para quarta às 15h.",
+    "distractors": 48,
+    "board": {
+      "Faculdade": [
+        {
+          "id": "t_mar",
+          "title": "Revisão do pôster"
+        },
+        {
+          "id": "t_pes",
+          "title": "Revisão do pôster do evento"
+        }
+      ]
+    },
+    "history": [
+      "Criado [P2] \"Revisão do pôster\" em Faculdade (t_mar)\nEssa revisão de pôster é para o projeto Marfim.",
+      "Criado [P2] \"Revisão do pôster do evento\" em Faculdade (t_pes)\nRevisar o pôster do evento de pesquisa."
+    ],
+    "expected": [
+      {
+        "words": [
+          "revisão",
+          "pôster"
+        ],
+        "section": "Faculdade",
+        "due": "2026-11-25",
+        "time": "15:00",
+        "action": "update",
+        "id": "t_mar"
+      }
+    ]
+  }
+]

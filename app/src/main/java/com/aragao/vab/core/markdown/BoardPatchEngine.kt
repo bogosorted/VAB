@@ -19,7 +19,8 @@ object BoardPatchEngine {
         configuredSections: List<SectionRuleConfig>,
         rawUserInput: String = "",
         today: LocalDate = LocalDate.now(),
-        nowTime: LocalTime = LocalTime.now()
+        nowTime: LocalTime = LocalTime.now(),
+        operationSources: Map<Int, String> = emptyMap()
     ): PatchOutcome {
         if (!decision.isValidDecision || decision.operations.isEmpty()) {
             return PatchOutcome(board, emptyList())
@@ -27,7 +28,7 @@ object BoardPatchEngine {
 
         val hasRawInput = rawUserInput.isNotBlank()
         val activeUserInput = if (hasRawInput) stripCancelledSelfCorrection(rawUserInput) else ""
-        val cancelledPrefix = if (hasRawInput && activeUserInput != rawUserInput) {
+        val cancelledPrefix = if (hasRawInput && activeUserInput != rawUserInput && rawUserInput.endsWith(activeUserInput)) {
             rawUserInput.removeSuffix(activeUserInput).trim()
         } else {
             ""
@@ -81,29 +82,30 @@ object BoardPatchEngine {
 
         val logs = mutableListOf<String>()
 
+        val indexedOperations = decision.operations.withIndex().toList()
         val filteredOperations = if (cancelledPrefix.isNotBlank() && decision.operations.size > 1) {
             val activeWords = stripAccents(activeUserInput).split(Regex("""[^a-z0-9]+""")).filter { it.length >= 3 }.toSet()
             val cancelledOnlyWords = stripAccents(cancelledPrefix).split(Regex("""[^a-z0-9]+"""))
                 .filter { it.length >= 3 && it !in activeWords }
                 .toSet()
-            decision.operations.filter { op ->
+            indexedOperations.filter { (_, op) ->
                 val titleWords = stripAccents(op.title.orEmpty()).split(Regex("""[^a-z0-9]+""")).filter { it.length >= 3 }
                 val hasCancelledOnlyWord = titleWords.any { it in cancelledOnlyWords }
                 !hasCancelledOnlyWord
-            }.ifEmpty { decision.operations.takeLast(1) }
+            }.ifEmpty { indexedOperations.takeLast(1) }
         } else {
-            decision.operations
+            indexedOperations
         }
 
-        for ((opIndex, op) in filteredOperations.withIndex()) {
+        for ((position, indexed) in filteredOperations.withIndex()) {
+            val (opIndex, op) = indexed
             when (op.op.trim().lowercase()) {
                 "create" -> {
                     val rawTitle = op.title?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                     val opClauseInput = if (hasRawInput) {
-                        resolveClauseForOperation(
+                        operationSources[opIndex] ?: resolveClauseForOperation(
                             opTitle = rawTitle,
-                            opIndex = opIndex,
-                            totalOps = filteredOperations.size,
+                            opIndex = position,
                             clauses = compoundClauses,
                             fallbackInput = activeUserInput
                         )
@@ -142,25 +144,22 @@ object BoardPatchEngine {
                     }
                     val opCleanDeadline = sanitizeDeadline(op.deadline)
                     val opCleanTime = sanitizeTime(op.time)
-                    val titleTime = extractExplicitTimeFromText(cleanTitle) ?: extractExplicitTimeFromText(rawTitle)
                     val clauseTime = if (hasRawInput) extractExplicitTimeFromText(opClauseInput) else null
                     val clauseDeadline = if (hasRawInput) extractExplicitDeadlineFromText(opClauseInput, today) else null
                     val clauseMentionedDate = if (hasRawInput) hasExplicitDateReference(opClauseInput) else true
                     val time = when {
                         !hasRawInput -> opCleanTime
-                        titleTime != null -> titleTime
                         clauseTime != null -> clauseTime
-                        filteredOperations.size > 1 && compoundClauses.size > 1 -> null
+                        compoundClauses.size > 1 -> null
                         else -> spokenTime
                     }
                     // Se o usuário falou horário sem falar data (ex: "às 7h" às 23:29), agenda para a próxima ocorrência (amanhã se já passou hoje)
                     val deadline = when {
                         !hasRawInput -> opCleanDeadline
                         clauseDeadline != null -> clauseDeadline
-                        filteredOperations.size > 1 && !clauseMentionedDate && spokenDeadline != null -> spokenDeadline
-                        filteredOperations.size > 1 && userMentionedAnyDate && opCleanDeadline != null -> opCleanDeadline
-                        spokenDeadline != null -> spokenDeadline
-                        userMentionedAnyDate -> opCleanDeadline
+                        compoundClauses.size > 1 && clauseMentionedDate -> opCleanDeadline
+                        compoundClauses.size <= 1 && spokenDeadline != null -> spokenDeadline
+                        compoundClauses.size <= 1 && userMentionedAnyDate -> opCleanDeadline
                         time != null -> {
                             val parsedTime = runCatching { LocalTime.parse(time) }.getOrNull()
                             if (parsedTime != null && !parsedTime.isAfter(nowTime)) {
@@ -220,22 +219,31 @@ object BoardPatchEngine {
                     val tid = op.target_id?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                     val loc = findTicketById(tid) ?: continue
                     val current = sectionTickets[loc.first]!![loc.second]
+                    val clause = if (hasRawInput) {
+                        operationSources[opIndex] ?: resolveClauseForOperation(
+                            current.title, position, compoundClauses, activeUserInput
+                        )
+                    } else ""
+                    val updateDate = if (hasRawInput) extractExplicitDeadlineFromText(clause, today) else null
+                    val updateTime = if (hasRawInput) extractExplicitTimeFromText(clause) else null
                     val nextPrio = if (op.priority != null) Priority.fromString(op.priority) else current.priority
                     val nextDeadline = when {
                         !hasRawInput -> if (op.deadline != null) (sanitizeDeadline(op.deadline) ?: current.deadline) else current.deadline
-                        spokenDeadline != null -> spokenDeadline
-                        userMentionedAnyDate && op.deadline != null -> sanitizeDeadline(op.deadline) ?: current.deadline
+                        updateDate != null -> updateDate
+                        hasExplicitDateReference(clause) && op.deadline != null -> sanitizeDeadline(op.deadline) ?: current.deadline
                         else -> current.deadline
                     }
                     val nextTime = when {
                         !hasRawInput -> if (op.time != null) sanitizeTime(op.time) else current.time
-                        spokenTime != null -> spokenTime
+                        updateTime != null -> updateTime
                         else -> current.time
                     }
                     val nextReminder = if (op.reminder_hours != null) {
                         sanitizeNotifyBeforeMinutes(op.reminder_hours, nextDeadline, nextTime)
                     } else if (nextDeadline == null && nextTime == null) {
                         0
+                    } else if (nextDeadline == current.deadline && nextTime == current.time) {
+                        current.reminderHours
                     } else {
                         current.reminderHours.takeIf { it > 0 } ?: 30
                     }
@@ -249,7 +257,13 @@ object BoardPatchEngine {
                         notes = op.notes?.trim()?.takeIf { it.isNotEmpty() } ?: current.notes
                     )
 
-                    val newSec = spokenSectionMatch ?: if (!op.section.isNullOrBlank()) resolveSectionName(op.section) else loc.first
+                    val movesSection = Regex("""(?iu)\b(mova|mover|move|transfira|transferir|trocar\s+de\s+se[cç][aã]o)\b""")
+                        .containsMatchIn(clause)
+                    val newSec = when {
+                        movesSection -> findMentionedSection(clause, configuredSections) ?: resolveSectionName(op.section)
+                        !hasRawInput && !op.section.isNullOrBlank() -> resolveSectionName(op.section)
+                        else -> loc.first
+                    }
                     if (newSec != loc.first) {
                         sectionTickets[loc.first]!!.removeAt(loc.second)
                         sectionTickets.getOrPut(newSec) { mutableListOf() }.add(updatedTicket)
@@ -274,6 +288,63 @@ object BoardPatchEngine {
             updatedBoard = board.copy(sections = rebuiltSections),
             appliedDescriptions = logs
         )
+    }
+
+    private data class ExplicitEdit(val operation: String, val targetTerms: Set<String>)
+
+    private fun groundExplicitEdits(
+        board: MarkdownBoard,
+        clauses: List<String>,
+        operations: List<TicketOperation>,
+        sections: List<SectionRuleConfig>,
+        today: LocalDate
+    ): List<TicketOperation> {
+        val requests = clauses.mapNotNull { clause ->
+            val completion = completeDirective.find(clause)?.groupValues?.get(1)
+            val reschedule = rescheduleDirective.find(clause)?.groupValues?.get(1)
+            when {
+                completion != null -> ExplicitEdit("complete", titleTerms(completion))
+                reschedule != null && (extractExplicitTimeFromText(clause) != null ||
+                    extractExplicitDeadlineFromText(clause, today) != null) -> ExplicitEdit("update", titleTerms(reschedule))
+                else -> null
+            }
+        }
+        if (requests.isEmpty()) return operations
+
+        val open = board.openTicketsWithSection().map { it.second.id to titleTerms(it.second.title) }
+        val resolved = requests.mapNotNull { request ->
+            val matches = open.map { (id, terms) -> id to request.targetTerms.intersect(terms).size }
+            val best = matches.maxOfOrNull { it.second } ?: return@mapNotNull null
+            val match = matches.singleOrNull { it.second == best && best >= 2 } ?: return@mapNotNull null
+            TicketOperation(op = request.operation, target_id = match.first)
+        }.distinct()
+        if (resolved.isEmpty()) return operations
+
+        val newClauses = clauses.filterNot(existingTaskDirective::containsMatchIn)
+        val newTerms = newClauses.map(::titleTerms)
+        val exactIdsByOperation = resolved.groupBy(TicketOperation::op)
+        val remaining = operations.filter { operation ->
+            if (operation.op == "create") {
+                val title = titleTerms(operation.title.orEmpty())
+                requests.none { title.intersect(it.targetTerms).size >= 2 } ||
+                    newTerms.any { title.intersect(it).size >= 2 }
+            } else {
+                val exact = exactIdsByOperation[operation.op].orEmpty()
+                exact.isEmpty() || requests.count { it.operation == operation.op } > exact.size ||
+                    exact.any { it.target_id == operation.target_id }
+            }
+        }
+
+        val repairs = resolved.filterNot { edit ->
+            remaining.any { it.op == edit.op && it.target_id == edit.target_id }
+        }
+        val independentCreates = newClauses.filter(newTaskDirective::containsMatchIn)
+        val additions = if (remaining.none { it.op == "create" } && independentCreates.isNotEmpty()) {
+            buildDecisionFromClauses(independentCreates, sections, today).operations
+        } else {
+            emptyList()
+        }
+        return remaining + repairs + additions
     }
 
     private fun sanitizeDeadline(raw: String?): String? {
@@ -555,7 +626,13 @@ object BoardPatchEngine {
             "5" to "quinta-feira",
             "6" to "sexta-feira"
         )
-        var s = raw.replace(Regex("""\b([2-6])\s*/\s*(?=\d{1,2}(?:[:h,.]\d{1,2}|\s*h|\s+e\s+))""")) { m ->
+        val with24HourTime = amPmTime.replace(raw) { match ->
+            val hour = match.groupValues[1].toInt() % 12 + if (match.groupValues[3].equals("p", true)) 12 else 0
+            val minutes = match.groupValues[2].toIntOrNull() ?: 0
+            val suffix = if (hour in 1..5) " da manhã" else ""
+            String.format("%02d:%02d", hour, minutes) + suffix
+        }
+        var s = with24HourTime.replace(Regex("""\b([2-6])\s*/\s*(?=\d{1,2}(?:[:h,.]\d{1,2}|\s*h|\s+e\s+))""")) { m ->
             val dayName = slashDayMap[m.groupValues[1]] ?: m.value
             "$dayName às "
         }
@@ -701,41 +778,60 @@ object BoardPatchEngine {
         return String.format("%02d:%02d", h, mRaw)
     }
 
+    private val amPmTime = Regex("""(?iu)\b(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])\.?m\b""")
+    private val sentenceBreak = Regex("""(?<=[.!?;])\s+|[\r\n]+""")
     private val selfCorrectionCueRegex = Regex(
-        """(?iu)^(.+?)\b(?:opa\s+|ah\s+|pera\s+|espera\s+)?(?:na\s+real\s+n[aã]o|na\s+real|na\s+verdade\s+n[aã]o|na\s+verdade|deixa\s+pra\s+l[aá]|esquece\s+o\s+que\s+eu\s+disse|esquece\s+isso|esquece|cancela\s+isso|cancela|acho\s+melhor\s+n[aã]o|melhor\s+n[aã]o|quer\s+dizer|quero\s+dizer|mudei\s+de\s+ideia|pensando\s+bem|ali[aá]s|errei|corrigindo|corrige\s+a[ií]|opa\s+n[aã]o|pera\s+n[aã]o|espera\s+n[aã]o|n[aã]o\s+espera)\b[\s,.:;-]*(.{3,})$"""
+        """(?iu)\b(?:opa\s+|ah\s+|pera\s+|espera\s+)?(?:na\s+real\s+n[aã]o|na\s+realidade(?=\s*(?:[,.;:!?]|$)|\s+(?:eu|quero|preciso|vou|tenho|amanh[aã]|hoje|[aà]s|at[eé]|\d{1,2})\b)|na\s+real|na\s+verdade\s+n[aã]o|na\s+verdade|deixa\s+pra\s+l[aá]|esquece\s+o\s+que\s+eu\s+disse|esquece\s+isso|esquece|cancela\s+isso|cancela|acho\s+melhor\s+n[aã]o|melhor\s+n[aã]o|quer\s+dizer|quero\s+dizer|mudei\s+de\s+ideia|pensando\s+bem|ali[aá]s|errei|corrigindo|corrige\s+a[ií]|(?:opa|pera|espera)[\s,]+n[aã]o|n[aã]o[\s,]+(?:pera(?:\s+a[ií])?|espera|calma))\b|(?iu)(?<=[,;])\s*(?:n[aã]o(?:[,\s]+n[aã]o)*|nono|no[,\s]+no)\s*,(?=\s*(?:at[eé]|[aà]s|pras|by|\d))"""
+    )
+    private val correctionRefersToPreviousTask = Regex(
+        """(?iu)(?:fazer\s+)?(?:isso(?:\s+mesmo)?|a\s+mesma\s+coisa)"""
+    )
+    private val statedCorrectionDate = Regex(
+        """(?iu)\b(depois\s+de\s+amanh[aã]|amanh[aã]|hoje|segunda(?:-feira)?|ter[cç]a(?:-feira)?|quarta(?:-feira)?|quinta(?:-feira)?|sexta(?:-feira)?|s[aá]bado|domingo|20\d{2}-\d{2}-\d{2})\b"""
     )
 
     internal fun stripCancelledSelfCorrection(userInput: String): String {
         val trimmed = userInput.trim()
-        val match = selfCorrectionCueRegex.find(trimmed) ?: return trimmed
-        val beforePart = match.groupValues[1].trim(' ', ',', '.', ';', ':')
-        val afterPart = match.groupValues[2].trim(' ', ',', '.', ';', ':')
-
-        val afterTitleProbe = stripTimeAndDateTokensForTitle(afterPart)
-        if (afterTitleProbe.length >= 4) {
-            return afterPart
-        }
-
-        // O usuário falou a tarefa antes e corrigiu APENAS o horário e/ou a data depois ("ir pra faculdade às 16h, na real não, às 18h")
-        val beforeTaskTitle = stripTimeAndDateTokensForTitle(beforePart)
-        if (beforeTaskTitle.length >= 3) {
-            val afterHasTime = extractExplicitTimeFromText(afterPart) != null
-            val afterHasDate = hasExplicitDateReference(afterPart)
-            val keptBeforeTime = if (!afterHasTime) extractExplicitTimeFromText(beforePart) else null
-            val keptBeforeDate = if (!afterHasDate) {
-                Regex("""(?iu)\b(depois\s+de\s+amanh[aã]|amanh[aã]|hoje|segunda(?:-feira)?|ter[cç]a(?:-feira)?|quarta(?:-feira)?|quinta(?:-feira)?|sexta(?:-feira)?|s[aá]bado|domingo)\b""")
-                    .find(beforePart)?.value
+        if (!selfCorrectionCueRegex.containsMatchIn(trimmed)) return trimmed
+        val sentences = mutableListOf<String>()
+        for (sentence in normalizeColloquialPtTranscript(trimmed).split(sentenceBreak)) {
+            val cue = selfCorrectionCueRegex.find(sentence)
+            if (sentences.isNotEmpty() && cue?.range?.first == 0 && sentence.substring(cue.range.last + 1).isNotBlank()) {
+                sentences[sentences.lastIndex] = sentences.last().trimEnd('.', '!', '?', ';') + " " + sentence
             } else {
-                null
+                sentences += sentence
             }
-            return listOfNotNull(
-                beforeTaskTitle,
-                keptBeforeDate,
-                keptBeforeTime?.let { "às $it" },
-                afterPart
-            ).joinToString(" ").trim()
         }
-        return afterPart
+        return sentences.mapIndexed { index, clause ->
+            val pieces = clause.split(selfCorrectionCueRegex)
+            val corrected = pieces.drop(1).fold(pieces.first().trim(' ', ',', ';', ':')) { previous, correction ->
+                val next = correction.trim(' ', ',', '.', ';', ':')
+                val nextTitle = stripTimeAndDateTokensForTitle(next)
+                val nextTime = extractExplicitTimeFromText(next)
+                val referenceOnly = nextTime != null && correctionRefersToPreviousTask.matches(nextTitle)
+                when {
+                    next.isBlank() -> previous
+                    nextTitle.length >= 4 && !referenceOnly -> next
+                    else -> {
+                        val oldTitle = stripTimeAndDateTokensForTitle(previous)
+                        val oldTime = if (nextTime == null) extractExplicitTimeFromText(previous) else null
+                        val oldDate = statedCorrectionDate.find(previous)?.value?.takeUnless { hasExplicitDateReference(next) }
+                        val schedule = if (referenceOnly) {
+                            val afterReference = next.replace(
+                                Regex("""(?iu)^.*?\b(?:isso(?:\s+mesmo)?|a\s+mesma\s+coisa)\b"""), ""
+                            ).trim()
+                            val statedDate = statedCorrectionDate.find(next)?.value
+                                ?.takeUnless { hasExplicitDateReference(afterReference) }
+                            val statedTime = nextTime?.takeUnless { extractExplicitTimeFromText(afterReference) != null }
+                            listOfNotNull(statedDate, statedTime?.let { "às $it" }, afterReference).joinToString(" ")
+                        } else next
+                        listOfNotNull(oldDate, oldTitle, oldTime?.let { "às $it" }, schedule).joinToString(" ")
+                    }
+                }
+            }
+            val ending = clause.lastOrNull()?.takeIf { it in ".!?;" && index < sentences.lastIndex }
+            if (ending != null && !corrected.endsWith(ending)) corrected + ending else corrected
+        }.joinToString(" ").trim()
     }
 
     private fun stripTimeAndDateTokensForTitle(clause: String): String {
@@ -822,15 +918,14 @@ object BoardPatchEngine {
         return null
     }
 
-    private fun resolveClauseForOperation(
+    internal fun resolveClauseForOperation(
         opTitle: String,
         opIndex: Int,
-        totalOps: Int,
         clauses: List<String>,
         fallbackInput: String
     ): String {
         val taskInput = stripLeadingProfileDeclaration(fallbackInput)
-        if (totalOps <= 1 || clauses.size <= 1) return taskInput
+        if (clauses.size <= 1) return taskInput
         val titleWords = stripAccents(opTitle)
             .split(Regex("""[^a-z0-9]+"""))
             .filter { it.length >= 4 }
@@ -901,6 +996,13 @@ object BoardPatchEngine {
         return if (hasRealOverlap && cleanedSlmTitle.length in 3..80) cleanedSlmTitle else whisperTitle
     }
 
+    private val requirementSentence = Regex(
+        """(?iu)\b(?:faz(?:em)?\s+parte\s+d[oa]\s+(?:mesm[oa]\s+)?(?:trabalho|relat[oó]rio|entrega|atividade)|precis(?:a|am)\s+constar|(?:[eé]|s[aã]o)\s+obrigat[oó]ri[oa]s?)\b"""
+    )
+    private val deliverableWithMaterials = Regex(
+        """(?iu)\b(?:entregar|enviar|apresentar)\b.*?\b(?:trabalho|relat[oó]rio|atividade|projeto)\b.*?\bcom\s+(.+)"""
+    )
+
     internal fun sanitizeAndAnchorNotes(
         rawNotes: String?,
         cleanTitle: String,
@@ -912,6 +1014,12 @@ object BoardPatchEngine {
         var candidate = rawNotes?.trim().orEmpty()
         if (rawUserInput.isBlank()) return candidate
 
+        val sentences = rawUserInput.split(sentenceBreak)
+        val inlineMaterials = deliverableWithMaterials.find(sentences.first())?.groupValues?.get(1)
+        val instructions = (listOfNotNull(inlineMaterials) + sentences.filter(requirementSentence::containsMatchIn))
+            .map { it.trim(' ', '.', ';').replaceFirstChar(Char::uppercaseChar) }
+            .filter(String::isNotBlank)
+            .distinct()
         // Remove repetição do título no começo da descrição (já exibido acima no card)
         val escapedTitle = Regex.escape(cleanTitle)
         val strippedTitlePrefix = candidate.replace(
@@ -969,10 +1077,16 @@ object BoardPatchEngine {
             normTitleOnly.startsWith(normNotes) ||
             (normNotes.startsWith(normTitleOnly) && candidate.length < normTitleOnly.length + 18)
         val hasBuddyPersonality = candidate.length >= 26 && !echoesTitleOnly
+        val candidateTerms = titleTerms(candidate)
+        val keptRequirements = instructions.all { candidateTerms.containsAll(titleTerms(it)) }
 
-        if (candidate.isNotBlank() && !leakedPromptClock && !leakedTopic && hasTopicOverlap && hasBuddyPersonality) {
-            return candidate
+        if (candidate.isNotBlank() && !leakedPromptClock && !leakedTopic && hasTopicOverlap &&
+            hasBuddyPersonality && keptRequirements
+        ) {
+            val hasKaomoji = Regex("""\([^()]*[^\p{L}\p{N}\s.,:;!?-][^()]*\)""").containsMatchIn(candidate)
+            return if (hasKaomoji) candidate else "$candidate ( •̀_•́ )"
         }
+        if (instructions.isNotEmpty()) return instructions.joinToString(". ", postfix = ". ( •̀_•́ )")
 
         val topicLower = cleanTitle.replaceFirstChar { it.lowercase() }
         return when {
@@ -1022,7 +1136,11 @@ object BoardPatchEngine {
         val splitRegex = Regex(
             """(?iu)\s+(?:e\s+tamb[eé]m\s+|e\s+depois\s+(?!de\s+amanh[aã])|al[eé]m\s+disso\s+|e\s+(?=(?:no\s+|na\s+)?(?:s[aá]bado|domingo|segunda|ter[cç]a|quarta|quinta|sexta|depois\s+de\s+amanh[aã]|amanh[aã]|hoje)\b)|e\s+(?=(?:[aà]s|de)\s+\d{1,2}))"""
         )
-        val initialParts = normalized.split(splitRegex)
+        // Keep descriptive sentences with their task. Start a new clause at a new request or schedule.
+        val newSentence = Regex(
+            """(?iu)(?<=[.!?;])\s+(?=(?:(?:na|no)\s+)?(?:hoje|amanh[aã]|(?:depois\s+de\s+)?amanh[aã]|segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo|[aà]s\s+\d|(?:(?:e|tamb[eé]m)\s+)*(?:preciso|tenho\s+que|vou|quero|me\s+lembr[ae]|j[aá]\s+terminei|remarc\w*|adi[ae]\b|joga\b|passa\b|muda\b|empurra\b)))"""
+        )
+        val initialParts = normalized.split(newSentence).flatMap { it.split(splitRegex) }
             .map { it.trim(' ', ',', '.', ';') }
             .filter { it.length >= 4 }
 
@@ -1039,8 +1157,31 @@ object BoardPatchEngine {
                 expanded.add(part)
             }
         }
-        return if (expanded.size >= 2) expanded else listOf(normalized)
+        if (expanded.size < 2) return listOf(normalized)
+        return expanded.filterNot { generalPlanningOpener.matches(stripAccents(it)) }.ifEmpty { expanded }
     }
+
+    private val generalPlanningOpener = Regex(
+        """^(?:(?:eu\s+)?(?:quero|preciso|vou|tenho\s+que)\s+)?(?:organizar|planejar)\s+(?:a|minha)\s+semana$"""
+    )
+
+    private val completeDirective = Regex(
+        """(?iu)^(?:j[aá]\s+)?(?:terminei|conclu[ií]|finalizei)\s+(.+)$"""
+    )
+
+    private val rescheduleDirective = Regex(
+        """(?iu)^(?:(?:quero|preciso|por\s+favor)\s+)?(?:remarc(?:ar|a|e)|adi(?:ar|a|e))\s+(.+)$"""
+    )
+
+    private val newTaskDirective = Regex(
+        """(?iu)^(?:tamb[eé]m\s+)?(?:(?:eu\s+)?(?:preciso|quero|tenho\s+que|vou)|me\s+lembr[ae])\b"""
+    )
+
+    internal fun isNewTaskRequest(clause: String): Boolean = newTaskDirective.containsMatchIn(clause)
+
+    private val existingTaskDirective = Regex(
+        """(?iu)^(?:(?:quero|preciso|por\s+favor)\s+)?(?:(?:j[aá]\s+)?(?:terminei|conclu[ií]|finalizei)|remarc(?:ar|a|e)|adi(?:ar|a|e)|atualiz(?:ar|a|e)\s+(?:o|a)\s+ticket)\b"""
+    )
 
     private val fillerStopWords = setOf(
         "teste", "testando", "alo", "oi", "ola", "opa", "ei", "buddy", "hm", "hum", "hmmm",
@@ -1048,6 +1189,12 @@ object BoardPatchEngine {
         "ta", "bom", "obrigado", "valeu", "nada", "nao", "so", "isso", "ah", "eh",
         "esbarrei", "botao", "engano", "desculpa", "apertei", "querer", "ignora", "esqueci"
     )
+
+    private val dismissedCapture = Regex(
+        """(?iu)\b(nada\s+n[aã]o|esbarrei(?:\s+no\s+bot[aã]o)?|apertei\s+sem\s+querer|esqueci\s+o\s+que\s+(?:eu\s+)?ia\s+falar|n[aã]o\s+precisa\s+anotar|ignora\s+isso|s[oó]\s+testando|teste\s+de\s+(?:som|microfone|[aá]udio|voz)|testando\s+(?:o\s+)?(?:microfone|[aá]udio|som|1|um)|gravando\s+teste|tudo\s+bem\s+buddy|oi\s+buddy\s+tudo\s+bem|bom\s+dia\s+buddy|boa\s+tarde\s+buddy|boa\s+noite\s+buddy)\b"""
+    )
+
+    internal fun isDismissedCapture(input: String): Boolean = dismissedCapture.containsMatchIn(input)
 
     /**
      * Garante que:
@@ -1059,9 +1206,10 @@ object BoardPatchEngine {
         userInput: String,
         decision: DecisionPayload,
         configuredSections: List<SectionRuleConfig>,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        board: MarkdownBoard? = null
     ): DecisionPayload {
-        if (Regex("""(?iu)\b(nada\s+n[aã]o|esbarrei(?:\s+no\s+bot[aã]o)?|apertei\s+sem\s+querer|esqueci\s+o\s+que\s+(?:eu\s+)?ia\s+falar|n[aã]o\s+precisa\s+anotar|ignora\s+isso|s[oó]\s+testando|teste\s+de\s+(?:som|microfone|[aá]udio|voz)|testando\s+(?:o\s+)?(?:microfone|[aá]udio|som|1|um)|gravando\s+teste|tudo\s+bem\s+buddy|oi\s+buddy\s+tudo\s+bem|bom\s+dia\s+buddy|boa\s+tarde\s+buddy|boa\s+noite\s+buddy)\b""").containsMatchIn(userInput)) {
+        if (isDismissedCapture(userInput)) {
             return DecisionPayload(
                 reasoning = decision.reasoning.ifBlank { "Entrada sem tarefa ou lembrete real." },
                 status = "INVALIDO",
@@ -1085,20 +1233,67 @@ object BoardPatchEngine {
         }
 
         val clauses = splitCompoundClauses(userInput)
-
-        // Se o usuário falou 2+ tarefas distintas mas o modelo só gerou 1 (ou marcou inválido), divide nos tickets corretos!
-        if (clauses.size >= 2 && decision.operations.size < clauses.size) {
-            return buildDecisionFromClauses(clauses, configuredSections, today, decision.memory_update)
+        val grounded = board?.let {
+            groundExplicitEdits(it, clauses, decision.operations, configuredSections, today)
+        } ?: decision.operations
+        val effective = if (grounded != decision.operations && grounded.isNotEmpty()) {
+            decision.copy(status = "VALIDO", invalid_reason = null, operations = grounded)
+        } else {
+            decision
         }
 
-        if (decision.isValidDecision && decision.operations.isNotEmpty()) {
-            return decision
+        if (clauses.all(existingTaskDirective::containsMatchIn) &&
+            effective.operations.none { it.op == "update" || it.op == "complete" }
+        ) {
+            return DecisionPayload(
+                reasoning = "Nenhuma tarefa existente pôde ser identificada.",
+                status = "INVALIDO",
+                invalid_reason = "Informe o nome da tarefa existente."
+            )
         }
 
-        return buildDecisionFromClauses(clauses, configuredSections, today, decision.memory_update)
+        if (clauses.size >= 2 && effective.operations.size <= clauses.size &&
+            clauses.none(existingTaskDirective::containsMatchIn) && effective.operations.all { it.op == "create" }
+        ) {
+            return reconcileTaskClauses(clauses, effective, configuredSections, today)
+        }
+        if (effective.isValidDecision && effective.operations.isNotEmpty()) return effective
+        return buildDecisionFromClauses(clauses, configuredSections, today, effective.memory_update)
     }
 
-    private fun buildDecisionFromClauses(
+    private fun reconcileTaskClauses(
+        clauses: List<String>,
+        decision: DecisionPayload,
+        sections: List<SectionRuleConfig>,
+        today: LocalDate
+    ): DecisionPayload {
+        val primary = clauses.map { sentenceBreak.split(it, limit = 2).first().trimEnd('.', ';') }
+        val fallback = buildDecisionFromClauses(primary, sections, today, decision.memory_update)
+        if (decision.operations.size <= 1) return fallback
+
+        val indices = primary.indices.toMutableSet()
+        val matched = mutableMapOf<Int, TicketOperation>()
+        for (operation in decision.operations) {
+            val title = titleTerms(operation.title.orEmpty())
+            val best = indices.map { it to title.intersect(titleTerms(primary[it])).size }
+                .maxByOrNull { it.second }
+            if (best != null && best.second > 0) {
+                matched[best.first] = operation
+                indices.remove(best.first)
+            }
+        }
+        if (indices.isEmpty()) return decision
+
+        return fallback.copy(operations = primary.indices.map { matched[it] ?: fallback.operations[it] })
+    }
+
+    private fun titleTerms(text: String): Set<String> =
+        stripAccents(text).split(Regex("""[^a-z0-9]+"""))
+            .filter { it.length >= 4 }
+            .map { it.take(4) }
+            .toSet()
+
+    internal fun buildDecisionFromClauses(
         clauses: List<String>,
         configuredSections: List<SectionRuleConfig>,
         today: LocalDate,

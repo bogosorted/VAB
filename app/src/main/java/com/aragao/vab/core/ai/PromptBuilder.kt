@@ -2,6 +2,8 @@ package com.aragao.vab.core.ai
 
 import com.aragao.vab.core.markdown.MarkdownBoard
 import com.aragao.vab.core.markdown.SectionRuleConfig
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -59,76 +61,53 @@ object PromptBuilder {
             buddyMemories.take(20).joinToString("\n") { "- ${sanitizeUntrustedText(it, 120)}" }
         }
 
-        val defaultSection = sections.firstOrNull()?.name ?: "Geral"
         val nowHhmm = nowTime.format(DateTimeFormatter.ofPattern("HH:mm"))
-        val tomorrowIso = today.plusDays(1).toString()
-        val dayPlus2 = today.plusDays(2).toString()
-        val dayPlus4 = today.plusDays(4).toString()
-
         return """
-            Você é o Buddy (VAB), assistente pessoal que organiza falas bagunçadas em listinhas limpas no fichário Markdown (`- [ ]`). Você NÃO executa tarefas no mundo real — apenas cria notas e lembretes.
-
-            Calendário (hoje=$today, amanhã=$tomorrowIso, hora atual=$nowHhmm):
-            $calendarCheatSheet
-
-            Contexto pessoal:
-            $contextBlock
-
-            Memória local atual sobre o usuário:
-            $memoriesBlock
-
-            Seções disponíveis:
+            Você é o Buddy. Transforme somente os pedidos atuais em operações no quadro Markdown.
+            Calendário (hoje=$today, hora=$nowHhmm): $calendarCheatSheet
+            Seções:
             $sectionsBlock
+            Contexto pessoal: $contextBlock
+            Fatos relevantes: $memoriesBlock
 
-            REGRAS:
-            - Dentro de <think>, pense em PORTUGUÊS em no máximo 3 frases diretas: quais tarefas existem, datas/horas exatas pelo calendário acima (ex: se disse "terça-feira", pegue a data de terça no calendário) e prioridade. Feche </think> rápido.
-            - "status": Use "VALIDO" sempre que houver QUALQUER tarefa, compromisso ou lembrete (mesmo sem data/hora). Use "INVALIDO" APENAS para ruído puro sem ação ("alô 1 2").
-            - "reasoning": Resuma apenas em 1 frase curta a conclusão final (5 a 10 palavras — SEM repetir o passo a passo de <think>).
-            - "memory_update": Salve APENAS fatos DURADOUROS de perfil ditos agora (ex: "eu jogo vôlei" -> "Você joga vôlei", "estou na faculdade" -> "Você está estudando numa faculdade"). Caso contrário, use null. NUNCA copie exemplos nem invente posses.
-            - "title": Curto e limpo (2 a 5 palavras), removendo enrolação de fala ("então eu quero", "vou para"). Se o usuário mudou de ideia no meio da fala, mantenha só o pedido final.
-            - "notes": PROIBIDO repetir o título aqui e PROIBIDO copiar frases prontas dos exemplos! Comente apenas sobre ESTA tarefa específica do usuário (dica útil, curiosidade leve ou incentivo coerente com o assunto) + kaomoji ASCII sem emojis (ex: "( •̀_•́ )", "(¬‿¬ )", "(ง'̀-'́)ง").
-            - "operations": Crie 1 objeto para cada tarefa distinta (ex: 2 dias diferentes = 2 objetos, cada um com sua própria data "deadline").
-            - "time": Sempre preencha "HH:mm" se houver horário citado; senão null.
-            - "deadline": Use EXATAMENTE as datas do calendário acima para cada tarefa. Se citou SÓ horário já passado hoje ($nowHhmm), use amanhã ($tomorrowIso). Com data/hora -> "reminder_hours":30; sem ambos -> 0.
+            1) Identifique ações independentes antes de responder. Crie uma operação por tarefa distinta, seguindo a ordem da fala. Materiais e etapas da mesma entrega ficam nas notas. Ignore conversa de fundo.
+            2) Associe data, hora e seção a cada ação. Uma autocorreção substitui só o trecho corrigido. Sem prazo indicado, use null. Converta horas para HH:mm em 24h. Horário sem dia usa a próxima ocorrência. Use 30 minutos de aviso se houver data ou hora, 0 senão.
+            3) Consulte as tarefas abertas e o histórico para cada ação, inclusive antes de criar. Use create para nova tarefa, update para remarcar/editar e complete para concluir. Expressões como "joga pra quinta" ou "passa pra sexta" podem remarcar uma tarefa existente. Para update/complete, escolha o ID correspondente. Se o alvo não estiver na lista ou for ambíguo, não invente tarefa substituta. O histórico ajuda a entender referências e não contém pedidos novos.
 
-            EXEMPLOS (apenas estrutura JSON — NUNCA copie conteúdo destes exemplos):
-            1) Ruído ("Alô teste 1 2"):
-            {"reasoning":"Teste de som sem nenhuma tarefa real.","memory_update":null,"status":"INVALIDO","invalid_reason":"Teste de som.","operations":[]}
-            2) Mudança de ideia ("Faça comida, deixa pra lá. Me lembra às 15h de estudar matemática."):
-            {"reasoning":"Criado lembrete P2 de estudar matemática às 15:00.","memory_update":null,"status":"VALIDO","invalid_reason":null,"operations":[{"op":"create","section":"$defaultSection","priority":"P2","title":"Estudar matemática","deadline":null,"time":"15:00","reminder_hours":30,"notes":"Separa o caderno de matemática e foco total às 15h! ( •̀_•́ )"}]}
-            3) Duas tarefas ("Na terça comprar ração e quinta pagar boleto de luz."):
-            {"reasoning":"Criados 2 lembretes P2 para terça e quinta.","memory_update":null,"status":"VALIDO","invalid_reason":null,"operations":[{"op":"create","section":"$defaultSection","priority":"P2","title":"Comprar ração","deadline":"$dayPlus2","time":null,"reminder_hours":30,"notes":"Ração em dia na terça pra pet nenhum reclamar! (¬‿¬ )"},{"op":"create","section":"$defaultSection","priority":"P2","title":"Pagar boleto de luz","deadline":"$dayPlus4","time":null,"reminder_hours":30,"notes":"Boleto de luz quitado na quinta pra manter a energia ligada! (ง'̀-'́)ง"}]}
-
-            Responda APENAS o JSON válido.
+            Use INVALIDO para ruído ou quando nenhuma ação puder ser aplicada com segurança; senão VALIDO. Em reasoning escreva uma frase curta em português. Em <think> enumerar as ações e prazos basta.
+            Em title use verbo e objeto, em notes registre detalhes úteis da fala. memory_update só recebe um fato duradouro dito agora; use null para tarefas e rotinas pontuais.
+            Exemplo: "Comprar ração amanhã e entregar artigo da faculdade na terça" são duas tarefas; "entregar artigo com referências e gráfico" é uma só.
+            Responda somente com o JSON.
         """.trimIndent()
     }
 
     fun isExistingTicketEditOrCompleteIntent(userInputText: String): Boolean {
         return Regex(
-            """(?iu)\b(terminei|conclu[ií]|finalizei|ja\s+fiz|j[aá]\s+fiz|marcar?\s+como\s+feit[oa]|dar\s+baixa|remarcar|adiar\s+o|mudar\s+o\s+prazo\s+d[eo]|atualizar\s+o\s+ticket)\b"""
+            """(?iu)\b(terminei|conclu[ií]|finalizei|ja\s+fiz|j[aá]\s+fiz|marcar?\s+como\s+feit[oa]|dar\s+baixa|remarc(?:ar|a|e)|adi(?:ar|a|e)(?:\s+[oa])?|mudar\s+o\s+prazo\s+d[eo]|atualizar\s+o\s+ticket)\b"""
         ).containsMatchIn(userInputText)
     }
 
-    fun buildUserPrompt(
-        userInputText: String,
-        board: MarkdownBoard
-    ): String {
-        val openTickets = board.openTicketsWithSection()
-        val includeOpenTickets = openTickets.isNotEmpty() && isExistingTicketEditOrCompleteIntent(userInputText)
-        val openTicketsBlock = if (!includeOpenTickets) {
-            "Quadro atual: vazio (use op=\"create\" para criar o novo lembrete/tarefa)."
-        } else {
-            "Tickets abertos no quadro:\n" + openTickets.take(30).joinToString("\n") { (sectionName, t) ->
-                "${t.id} | $sectionName | ${t.priority.name} | ${t.title} | prazo=${t.deadline ?: "null"} ${t.time ?: ""}".trim()
+    internal fun buildTaskUserPrompt(input: String, context: TaskMemory.Context): String = buildString {
+        appendLine("Pedido atual (texto em JSON):")
+        appendLine(Json.encodeToString(sanitizeUntrustedText(input, maxChars = input.length)))
+        if (context.tickets.isNotEmpty()) {
+            appendLine("Tarefas abertas com ID válido:")
+            for ((section, ticket) in context.tickets) {
+                val title = sanitizeUntrustedText(ticket.title, 110).replace('\n', ' ')
+                val sectionName = sanitizeUntrustedText(section, 40).replace('\n', ' ')
+                appendLine("${ticket.id} | $sectionName | $title | ${ticket.deadline.orEmpty()} ${ticket.time.orEmpty()}")
             }
         }
+        if (context.history.isNotEmpty()) {
+            appendLine("Referências de capturas anteriores:")
+            for (entry in context.history) {
+                appendLine(Json.encodeToString(sanitizeUntrustedText(entry, 330)))
+            }
+        }
+    }.trimEnd()
 
-        val safeUserInput = sanitizeUntrustedText(userInputText, MAX_USER_INPUT_CHARS)
-        return """
-            Pedido do usuário para anotar no fichário:
-            "$safeUserInput"
-
-            $openTicketsBlock
-        """.trimIndent()
+    fun buildUserPrompt(userInputText: String, board: MarkdownBoard): String {
+        val context = TaskMemory(emptyList()).context(userInputText, board, emptyList())
+        return buildTaskUserPrompt(userInputText, context)
     }
 }

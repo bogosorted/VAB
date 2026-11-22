@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.CancellationException
@@ -48,8 +50,9 @@ data class ModelRuntimeStatus(
 class ModelManager(private val context: Context) {
 
     companion object {
-        const val DEFAULT_QWEN_ASSET = "qwen-default.gguf"
-        const val DEFAULT_QWEN_FILENAME = "qwen3-1.7b-q4_k_m.gguf"
+        const val DEFAULT_QWEN_FILENAME = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        const val DEFAULT_QWEN_ASSET = DEFAULT_QWEN_FILENAME
+        private const val DEFAULT_QWEN_SIZE = 491_400_032L
         const val DEFAULT_WHISPER_ASSET = "whisper-default.bin"
         const val DEFAULT_WHISPER_FILENAME = "whisper-small-q8_0.bin"
         const val RELEASE_IMMEDIATELY_ON_IDLE = true
@@ -60,6 +63,7 @@ class ModelManager(private val context: Context) {
     val llamaEngine = LlamaEngine()
 
     private var keepAliveJob: Job? = null
+    private val inferenceMutex = Mutex()
     private val activeCancelled = AtomicBoolean(false)
 
     fun cancelActiveInference() {
@@ -75,7 +79,7 @@ class ModelManager(private val context: Context) {
         File(context.filesDir, "models").apply { mkdirs() }
     }
 
-    suspend fun resolveWhisperModel(customPath: String?): File? = withContext(Dispatchers.IO) {
+    private suspend fun resolveWhisperModel(customPath: String?): File? = withContext(Dispatchers.IO) {
         if (!customPath.isNullOrBlank()) {
             val f = File(customPath)
             if (f.exists() && f.length() > 0L) return@withContext f
@@ -109,44 +113,40 @@ class ModelManager(private val context: Context) {
         findExternalModelFile(".bin")
     }
 
-    suspend fun resolveSlmModel(customPath: String?): File? = withContext(Dispatchers.IO) {
+    private suspend fun resolveSlmModel(customPath: String?): File? = withContext(Dispatchers.IO) {
         if (!customPath.isNullOrBlank()) {
             val f = File(customPath)
             if (f.exists() && f.length() > 0L) return@withContext f
         }
 
-        // Remove modelos SLM antigos (0.5B / 1.5B) ao fazer upgrade para Qwen3 1.7B sem desperdiçar espaço
-        for (oldSlmName in listOf("qwen-default.gguf", "qwen-1.5b-q4_k_m.gguf")) {
-            val oldSlmFile = File(modelsDir, oldSlmName)
-            if (oldSlmFile.exists()) {
-                runCatching { oldSlmFile.delete() }
-            }
-        }
-
         val internalFile = File(modelsDir, DEFAULT_QWEN_FILENAME)
-        if (internalFile.exists() && internalFile.length() > 900_000_000L) {
+        if (internalFile.length() == DEFAULT_QWEN_SIZE) {
             return@withContext internalFile
         }
 
         if (hasAsset("models/$DEFAULT_QWEN_ASSET")) {
             _runtimeStatus.value = _runtimeStatus.value.copy(
-                statusMessage = "Preparando Qwen3 1.7B offline (1ª vez)..."
+                statusMessage = "Preparando Qwen2.5 0.5B offline (1ª vez)..."
             )
             if (extractAssetIfPresent("models/$DEFAULT_QWEN_ASSET", internalFile)) {
                 return@withContext internalFile
             }
         }
 
-        findExternalModelFile(".gguf")
+        findExternalModelFile(".gguf", DEFAULT_QWEN_FILENAME)
     }
 
-    private fun findExternalModelFile(extension: String): File? {
+    private fun findExternalModelFile(extension: String, preferredName: String? = null): File? {
         val searchDirs = listOfNotNull(
             context.getExternalFilesDir("models"),
             context.getExternalFilesDir(null),
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "vab-models"),
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         )
+        if (preferredName != null) {
+            searchDirs.asSequence().map { File(it, preferredName) }
+                .firstOrNull { it.isFile && it.length() == DEFAULT_QWEN_SIZE }?.let { return it }
+        }
         for (dir in searchDirs) {
             val found = runCatching {
                 dir.listFiles { file ->
@@ -162,7 +162,7 @@ class ModelManager(private val context: Context) {
         customWhisperPath: String?,
         customSlmPath: String?,
         preferNativeSpeech: Boolean = true
-    ) {
+    ) = inferenceMutex.withLock {
         val w = resolveWhisperModel(customWhisperPath)
         val s = resolveSlmModel(customSlmPath)
         val ready = if (preferNativeSpeech) s != null else (w != null && s != null)
@@ -181,7 +181,7 @@ class ModelManager(private val context: Context) {
     suspend fun transcribeBatchAndReleaseWhisper(
         wavFile: File,
         customWhisperPath: String?
-    ): Result<String> {
+    ): Result<String> = inferenceMutex.withLock {
         keepAliveJob?.cancel()
         // Garante que SLM e Whisper não disputem pico de RAM simultaneamente em aparelhos menores
         if (llamaEngine.isLoaded) {
@@ -189,7 +189,7 @@ class ModelManager(private val context: Context) {
         }
 
         val modelFile = resolveWhisperModel(customWhisperPath)
-            ?: return Result.failure(IllegalStateException("Modelo de voz (.bin) não encontrado. Importe na aba Buddy ou instale o APK completo."))
+            ?: return@withLock Result.failure(IllegalStateException("Modelo de voz (.bin) não encontrado. Importe na aba Buddy ou instale o APK completo."))
 
         _runtimeStatus.value = _runtimeStatus.value.copy(
             whisperModelFile = modelFile,
@@ -203,14 +203,14 @@ class ModelManager(private val context: Context) {
                 whisperLoadedInRam = false,
                 statusMessage = "Falha ao carregar modelo Whisper"
             )
-            return Result.failure(IllegalStateException("Falha ao inicializar Whisper em C++"))
+            return@withLock Result.failure(IllegalStateException("Falha ao inicializar Whisper em C++"))
         }
 
         val text = whisperEngine.transcribeWavFile(wavFile, "pt")
-        return Result.success(text)
+        Result.success(text)
     }
 
-    suspend fun unloadWhisperNow() {
+    suspend fun unloadWhisperNow() = inferenceMutex.withLock {
         whisperEngine.unload()
         _runtimeStatus.value = _runtimeStatus.value.copy(
             whisperLoadedInRam = false
@@ -223,7 +223,7 @@ class ModelManager(private val context: Context) {
         gbnfGrammar: String,
         customSlmPath: String?,
         onPartialJson: ((String) -> Unit)? = null
-    ): Result<String> {
+    ): Result<String> = inferenceMutex.withLock {
         activeCancelled.set(false)
         keepAliveJob?.cancel()
         if (whisperEngine.isLoaded) {
@@ -231,10 +231,10 @@ class ModelManager(private val context: Context) {
         }
 
         val modelFile = resolveSlmModel(customSlmPath)
-            ?: return Result.failure(IllegalStateException("Modelo de IA (.gguf) não encontrado. Importe na aba Buddy ou instale o APK completo."))
+            ?: return@withLock Result.failure(IllegalStateException("Modelo de IA (.gguf) não encontrado. Importe na aba Buddy ou instale o APK completo."))
 
         if (activeCancelled.get()) {
-            return Result.failure(InferenceCancelledException())
+            return@withLock Result.failure(InferenceCancelledException())
         }
 
         _runtimeStatus.value = _runtimeStatus.value.copy(
@@ -251,12 +251,12 @@ class ModelManager(private val context: Context) {
                 inferenceStage = AiInferenceStage.IDLE,
                 statusMessage = "Falha ao carregar modelo Qwen (.gguf)"
             )
-            return Result.failure(IllegalStateException("Falha ao inicializar Qwen no llama.cpp"))
+            return@withLock Result.failure(IllegalStateException("Falha ao inicializar Qwen no llama.cpp"))
         }
 
         if (activeCancelled.get()) {
             scheduleKeepAliveUnload()
-            return Result.failure(InferenceCancelledException())
+            return@withLock Result.failure(InferenceCancelledException())
         }
 
         val jsonOut = llamaEngine.generateConstrainedJson(
@@ -286,12 +286,13 @@ class ModelManager(private val context: Context) {
 
         scheduleKeepAliveUnload()
         if (activeCancelled.get()) {
-            return Result.failure(InferenceCancelledException())
+            return@withLock Result.failure(InferenceCancelledException())
         }
-        return if (jsonOut.isNotBlank()) {
-            Result.success(jsonOut)
-        } else {
-            Result.failure(IllegalStateException("Saída JSON vazia retornada pelo SLM"))
+        when {
+            jsonOut == "__VAB_ERROR__:PROMPT_TOO_LONG" ->
+                Result.failure(IllegalArgumentException("A nota excede o limite do modelo. Divida o texto em anotações menores."))
+            jsonOut.isBlank() -> Result.failure(IllegalStateException("Saída JSON vazia retornada pelo SLM"))
+            else -> Result.success(jsonOut)
         }
     }
 
@@ -299,19 +300,16 @@ class ModelManager(private val context: Context) {
         // Libera imediatamente a RAM nativa ao concluir a decisão (sem reter 480MB por 2 minutos)
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
-            whisperEngine.unload()
-            llamaEngine.unload()
-            _runtimeStatus.value = _runtimeStatus.value.copy(
-                whisperLoadedInRam = false,
-                slmLoadedInRam = false,
-                inferenceStage = AiInferenceStage.IDLE,
-                statusMessage = "Descansando • memória livre"
-            )
+            inferenceMutex.withLock { releaseModels() }
         }
     }
 
-    suspend fun forceReleaseAllRam() {
+    suspend fun forceReleaseAllRam() = inferenceMutex.withLock {
         keepAliveJob?.cancel()
+        releaseModels()
+    }
+
+    private suspend fun releaseModels() {
         whisperEngine.unload()
         llamaEngine.unload()
         _runtimeStatus.value = _runtimeStatus.value.copy(

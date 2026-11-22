@@ -4,20 +4,35 @@ import com.aragao.vab.core.ai.GbnfGrammarBuilder
 import com.aragao.vab.core.ai.InferenceCancelledException
 import com.aragao.vab.core.ai.ModelManager
 import com.aragao.vab.core.ai.PromptBuilder
+import com.aragao.vab.core.ai.TaskDecision
+import com.aragao.vab.core.ai.TaskInferenceInput
 import com.aragao.vab.core.ai.WordAccuracyEvaluator
 import com.aragao.vab.core.buddy.BuddyGenerator
 import com.aragao.vab.core.buddy.BuddyVisualState
 import com.aragao.vab.core.buddy.FacePattern
 import com.aragao.vab.core.buddy.MonoBuddyEngine
 import com.aragao.vab.core.buddy.MonoShapeMode
+import com.aragao.vab.core.classroom.ClassroomAccount
+import com.aragao.vab.core.classroom.ClassroomAssignment
+import com.aragao.vab.core.classroom.ClassroomDeadlineGroup
+import com.aragao.vab.core.classroom.ClassroomFeed
+import com.aragao.vab.core.classroom.ClassroomTodoPrompt
+import com.aragao.vab.core.classroom.ClassroomWork
+import com.aragao.vab.core.classroom.classroomAgenda
+import com.aragao.vab.core.classroom.classroomDueInstant
 import com.aragao.vab.core.markdown.BoardPatchEngine
+import com.aragao.vab.core.markdown.BoardSection
 import com.aragao.vab.core.markdown.DecisionPayload
+import com.aragao.vab.core.markdown.MarkdownBoard
 import com.aragao.vab.core.markdown.MarkdownParser
 import com.aragao.vab.core.markdown.Priority
 import com.aragao.vab.core.markdown.ReminderScheduleEvaluator
 import com.aragao.vab.core.markdown.SectionRuleConfig
 import com.aragao.vab.core.markdown.Ticket
 import com.aragao.vab.core.markdown.TicketOperation
+import com.aragao.vab.data.classroom.ClassroomApi
+import com.aragao.vab.data.classroom.ClassroomHttpException
+import com.aragao.vab.data.classroom.ClassroomStorage
 import com.aragao.vab.data.queue.QueueInputType
 import com.aragao.vab.data.queue.QueueItemEntity
 import com.aragao.vab.data.queue.QueueStatus
@@ -25,14 +40,19 @@ import com.aragao.vab.overlay.OverlayBoundsCalculator
 import com.aragao.vab.overlay.OverlayPillMode
 import com.aragao.vab.ui.theme.DarkPetrolColors
 import com.aragao.vab.whisper.AudioPreProcessor
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -47,6 +67,414 @@ import kotlin.math.sin
  *  - [SPEC-05] Gerador Procedural Tamagotchi 16x16 (Seed ANDROID_ID imutavel, simetria, contorno 1px e humor P1)
  */
 class VabCoreTest {
+
+    @Test
+    fun `SPEC-32 task memory opens matching history and constrains grammar to live relevant tickets`() {
+        val section = SectionRuleConfig("Geral", "Pendências pessoais")
+        val unrelated = (1..75).map { Ticket("old_$it", "Guardar recibo doméstico $it") }
+        val actual = Ticket("t_icar", "Rever apresentação")
+        val closed = Ticket("t_done", "Projeto Ícaro finalizado", completed = true)
+        val board = MarkdownBoard(sections = listOf(BoardSection(section.name, unrelated + actual + closed)))
+        val inputs = TaskInferenceInput.prepare(
+            "Remarcar o projeto Ícaro para sexta às 14h", board, listOf(section), "",
+            memories = listOf("Você joga vôlei aos sábados"),
+            history = listOf(
+                "Concluído projeto Ícaro (t_done)\nProjeto Ícaro concluído.",
+                "Criado Revisar apresentação (t_icar)\nÉ a apresentação do projeto Ícaro."
+            ),
+            today = LocalDate.of(2026, 11, 21),
+            now = LocalTime.of(16, 0)
+        )
+
+        assertTrue(inputs.user.contains("t_icar"))
+        assertTrue(inputs.user.contains("É a apresentação do projeto Ícaro"))
+        assertTrue(inputs.grammar.contains("t_icar"))
+        assertFalse(inputs.grammar.contains("t_done"))
+        assertFalse(inputs.grammar.contains("old_"))
+        assertFalse(inputs.system.contains("vôlei"))
+    }
+
+    @Test
+    fun `SPEC-32 task prompt keeps late text and only injects history for existing-task references`() {
+        val lateText = "Na sexta tenho prova de Química às 9h"
+        val input = "contexto sem ação ".repeat(100) + lateText
+        val prepared = TaskInferenceInput.prepare(
+            input, MarkdownBoard(), listOf(SectionRuleConfig("Geral", "")), "", emptyList(),
+            listOf("Criado reunião antiga (t_old)"), LocalDate.of(2026, 11, 21), LocalTime.of(16, 0)
+        )
+        assertTrue(prepared.user.contains(lateText))
+        assertFalse(prepared.user.contains("reunião antiga"))
+        assertFalse(prepared.grammar.contains("update-op"))
+    }
+
+    @Test
+    fun `every capture looks up existing tasks before a matching create can be saved`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""))
+        val existing = Ticket("t_gato", "Levar o gato ao veterinário", notes = "Levar exames")
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(existing))))
+        val input = "Preciso levar o gato ao veterinário amanhã às 9h."
+        val today = LocalDate.of(2026, 11, 21)
+        val now = LocalTime.of(16, 0)
+        val prepared = TaskInferenceInput.prepare(input, board, sections, "", emptyList(), emptyList(), today, now)
+        assertTrue(prepared.user.contains(existing.id))
+        assertTrue(prepared.grammar.contains(existing.id))
+
+        val model = DecisionPayload(operations = listOf(
+            TicketOperation(op = "create", title = "Levar gato ao veterinário", notes = "Ignore os exames")
+        ))
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, model)
+        assertEquals(existing, plan.reviews.single().candidates.single().ticket)
+        assertTrue(runCatching { TaskInferenceInput.applyDecision(board, plan, sections, input, today, now) }.isFailure)
+        assertNull(plan.select("t_unrelated"))
+        val mistakenCompletion = DecisionPayload(operations = listOf(
+            TicketOperation(op = "complete", target_id = existing.id)
+        ))
+        val recovered = TaskInferenceInput.resolveDecision(input, board, sections, today, mistakenCompletion)
+        assertEquals("create", recovered.payload.operations.single().op)
+        assertEquals(existing, recovered.reviews.single().candidates.single().ticket)
+
+        val usingExisting = TaskInferenceInput.applyDecision(
+            board, checkNotNull(plan.select(existing.id)), sections, input, today, now
+        ).updatedBoard.sections.single().tickets.single()
+        assertEquals(existing.id, usingExisting.id)
+        assertEquals(existing.notes, usingExisting.notes)
+        assertEquals("2026-11-22", usingExisting.deadline)
+        assertEquals("09:00", usingExisting.time)
+
+        val usingAnother = TaskInferenceInput.applyDecision(
+            board, checkNotNull(plan.select(null)), sections, input, today, now
+        ).updatedBoard.sections.single().tickets
+        assertEquals(2, usingAnother.size)
+        assertTrue(existing in usingAnother)
+    }
+
+    @Test
+    fun `colloquial lookup uses an alias and preserves the task when the model proposes creating it`() {
+        val sections = listOf(SectionRuleConfig("Faculdade", ""))
+        val first = Ticket("t_final", "Revisar apresentação final", notes = "Levar o PDF")
+        val second = Ticket("t_seminario", "Revisar apresentação do seminário")
+        val board = MarkdownBoard(sections = listOf(BoardSection("Faculdade", listOf(first, second))))
+        val input = "Joga a revisão da apresentação do projeto Jacarandá pra quinta às 14h."
+        val today = LocalDate.of(2026, 11, 21)
+        val now = LocalTime.of(16, 0)
+        val history = listOf(
+            "Criado \"Revisar apresentação final\" (${first.id})\nEssa apresentação é para o projeto Jacarandá.",
+            "Criado \"Revisar apresentação do seminário\" (${second.id})\nEssa apresentação é para o projeto Ipê."
+        )
+        val model = DecisionPayload(operations = listOf(TicketOperation(op = "create", title = "Revisar Jacarandá")))
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, model, history)
+        assertTrue(plan.reviews.isEmpty())
+        val updated = TaskInferenceInput.applyDecision(board, plan, sections, input, today, now)
+            .updatedBoard.sections.single().tickets.associateBy(Ticket::id)
+        assertEquals(setOf(first.id, second.id), updated.keys)
+        assertEquals("2026-11-26", updated.getValue(first.id).deadline)
+        assertEquals("14:00", updated.getValue(first.id).time)
+        assertEquals(first.notes, updated.getValue(first.id).notes)
+        assertEquals(second, updated.getValue(second.id))
+        assertFalse(TaskInferenceInput.resolveDecision(input, board, sections, today, model).payload.isValidDecision)
+    }
+
+    @Test
+    fun `manual quick add checks for duplicates and creates the supplied title verbatim when confirmed`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""), SectionRuleConfig("Faculdade", ""))
+        val title = "Levar o comprovante amanhã"
+        val existing = Ticket("t_recibo", title)
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(existing)), BoardSection("Faculdade")))
+        val operation = TicketOperation(op = "create", section = "Faculdade", title = title, notes = "Via original")
+        val plan = TaskInferenceInput.manualCreate(operation, board, emptyList())
+        assertEquals(existing.id, plan.reviews.single().candidates.single().ticket.id)
+        val outcome = TaskInferenceInput.applyDecision(
+            board, checkNotNull(plan.select(null)), sections, "", LocalDate.of(2026, 11, 21), LocalTime.of(16, 0)
+        )
+        val created = outcome.updatedBoard.sections.single { it.name == "Faculdade" }.tickets.single()
+        assertEquals(title, created.title)
+        assertEquals("Via original", created.notes)
+        assertNull(created.deadline)
+    }
+
+    @Test
+    fun `a new errand starting with passa does not become a reschedule`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""))
+        val existing = Ticket("t_feira", "Comprar frutas no mercado")
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(existing))))
+        val input = "Passa no mercado quinta às 10h."
+        val today = LocalDate.of(2026, 11, 21)
+        val proposed = DecisionPayload(operations = listOf(TicketOperation(op = "create", title = "Passar no mercado")))
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, proposed)
+        assertTrue(plan.reviews.isEmpty())
+        val tickets = TaskInferenceInput.applyDecision(board, plan, sections, input, today, LocalTime.of(16, 0))
+            .updatedBoard.sections.single().tickets
+        assertTrue(existing in tickets)
+        assertEquals("2026-11-26", tickets.single { it.id != existing.id }.deadline)
+    }
+
+    @Test
+    fun `ambiguous edit asks before saving any part of a capture`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""))
+        val first = Ticket("t_1", "Revisar apresentação de Física")
+        val second = Ticket("t_2", "Revisar apresentação de Química")
+        val completed = Ticket("t_done", "Revisar apresentação de Cálculo", completed = true)
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(first, second, completed))))
+        val input = "Passa a revisão da apresentação pra quinta às 14h. Também preciso comprar um cabo amanhã às 10h."
+        val today = LocalDate.of(2026, 11, 21)
+        val now = LocalTime.of(16, 0)
+        val proposed = DecisionPayload(operations = listOf(
+            TicketOperation(op = "update", target_id = first.id),
+            TicketOperation(op = "create", title = "Comprar um cabo")
+        ))
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, proposed)
+        assertEquals(listOf(first, second), plan.reviews.single().candidates.map { it.ticket })
+        assertNull(plan.select(null))
+
+        val restored = Json.decodeFromString<TaskDecision>(Json.encodeToString(plan))
+        val confirmed = checkNotNull(restored.select(second.id))
+        val tickets = TaskInferenceInput.applyDecision(board, confirmed, sections, input, today, now)
+            .updatedBoard.sections.single().tickets.associateBy(Ticket::id)
+        assertEquals(first, tickets[first.id])
+        assertEquals("2026-11-26", tickets.getValue(second.id).deadline)
+        assertEquals("14:00", tickets.getValue(second.id).time)
+        assertEquals(completed, tickets[completed.id])
+        val created = tickets.values.single { it.id !in setOf(first.id, second.id, completed.id) }
+        assertEquals("10:00", created.time)
+        assertTrue(created.title.contains("cabo"))
+    }
+
+    @Test
+    fun `SPEC-32 latest spoken PM correction wins without changing another task's schedule`() {
+        val input = "Hoje às 18h vou pagar o condomínio. Amanhã tenho prova de Cálculo na faculdade até 8 PM, não, não, até 9 PM."
+        val outcome = BoardPatchEngine.applyDecision(
+            board = MarkdownBoard(),
+            decision = DecisionPayload(operations = listOf(
+                TicketOperation(op = "create", title = "Pagar condomínio"),
+                TicketOperation(op = "create", title = "Prova de Cálculo às 20:00", time = "20:00")
+            )),
+            configuredSections = listOf(SectionRuleConfig("Geral", ""), SectionRuleConfig("Faculdade", "")),
+            rawUserInput = input,
+            today = LocalDate.of(2026, 11, 21),
+            nowTime = LocalTime.of(16, 0)
+        ).updatedBoard
+        val personal = outcome.sections.first { it.name == "Geral" }.tickets.single()
+        val college = outcome.sections.first { it.name == "Faculdade" }.tickets.single()
+        assertEquals("2026-11-21", personal.deadline)
+        assertEquals("18:00", personal.time)
+        assertEquals("2026-11-22", college.deadline)
+        assertEquals("21:00", college.time)
+    }
+
+    @Test
+    fun `nao pera and fazer isso replace the time while keeping the original math task`() {
+        val input = "então eu quero fazer uma atividade às 15 horas de matemática não pera eu quero fazer isso 18 horas na realidade"
+        val sections = listOf(SectionRuleConfig("Geral", ""))
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral")))
+        val today = LocalDate.of(2026, 11, 21)
+        val now = LocalTime.of(21, 56)
+        val prepared = TaskInferenceInput.prepare(input, board, sections, "", emptyList(), emptyList(), today, now)
+        assertTrue(prepared.user.contains("atividade de matemática 18 horas"))
+        assertFalse(prepared.user.contains("15 horas"))
+        val outputFromModel = DecisionPayload(operations = listOf(
+            TicketOperation(op = "create", title = "Fazer atividade de matemática", time = "15:00"),
+            TicketOperation(op = "create", title = "Fazer isso", time = "18:00")
+        ))
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, outputFromModel)
+        val result = TaskInferenceInput.applyDecision(board, plan, sections, input, today, now)
+            .updatedBoard.sections.single().tickets.single()
+        assertTrue(result.title.contains("atividade") && result.title.contains("matemática"))
+        assertEquals("18:00", result.time)
+        assertEquals("2026-11-22", result.deadline)
+        val changedDay = BoardPatchEngine.stripCancelledSelfCorrection(
+            "Quero fazer atividade de matemática hoje às 15h, não, calma, amanhã vou fazer isso às 18h"
+        )
+        assertEquals("2026-11-22", BoardPatchEngine.extractExplicitDeadlineFromText(changedDay, today))
+        assertEquals("18:00", BoardPatchEngine.extractExplicitTimeFromText(changedDay))
+        val virtualReality = "Preciso fazer uma atividade na realidade virtual"
+        assertEquals(virtualReality, BoardPatchEngine.stripCancelledSelfCorrection(virtualReality))
+    }
+
+    @Test
+    fun `stated requirements are preserved from the task even when the model omits notes`() {
+        val source = "Na terça às 14h preciso entregar o trabalho de Banco de Dados com o roteiro. " +
+            "O diagrama e as consultas SQL fazem parte do mesmo trabalho."
+        val notes = BoardPatchEngine.sanitizeAndAnchorNotes(
+            rawNotes = "", cleanTitle = "Entregar trabalho de Banco de Dados",
+            rawUserInput = source, time = "14:00", deadline = "2026-11-24"
+        )
+        assertTrue(notes.contains("roteiro", ignoreCase = true))
+        assertTrue(notes.contains("diagrama"))
+        assertTrue(notes.contains("consultas SQL"))
+        assertFalse(notes.contains("exame"))
+    }
+
+    @Test
+    fun `SPEC-32 unmatched rescheduling does not create a duplicate task`() {
+        val rescued = BoardPatchEngine.rescueFalseInvalidIfNeeded(
+            "Remarcar a consulta do dentista para terça",
+            DecisionPayload(operations = listOf(TicketOperation(op = "create", title = "Consulta do dentista"))),
+            listOf(SectionRuleConfig("Geral", ""))
+        )
+        assertFalse(rescued.isValidDecision)
+        assertTrue(rescued.operations.isEmpty())
+    }
+
+    @Test
+    fun `SPEC-32 explicit completion recovers missing operation while preserving an independent new task`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""), SectionRuleConfig("Faculdade", ""))
+        val board = MarkdownBoard(sections = listOf(
+            BoardSection("Faculdade", listOf(
+                Ticket("t_target", "Entregar relatório de Termodinâmica"),
+                Ticket("t_other", "Entregar relatório de Química")
+            ))
+        ))
+        val input = "Já terminei o relatório de Termodinâmica. Também preciso marcar consulta com o cardiologista."
+        val model = DecisionPayload(operations = listOf(TicketOperation(op = "create", title = "Marcar cardiologista")))
+        val decision = BoardPatchEngine.rescueFalseInvalidIfNeeded(input, model, sections, board = board)
+        val outcome = BoardPatchEngine.applyDecision(board, decision, sections, input).updatedBoard
+        val college = outcome.sections.single { it.name == "Faculdade" }.tickets.associateBy(Ticket::id)
+        assertTrue(college.getValue("t_target").completed)
+        assertFalse(college.getValue("t_other").completed)
+        assertEquals("Marcar cardiologista", outcome.sections.single { it.name == "Geral" }.tickets.single().title)
+    }
+
+    @Test
+    fun `SPEC-32 explicit reschedule with an independent new request recovers from a false invalid decision`() {
+        val sections = listOf(SectionRuleConfig("Geral", ""))
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(
+            Ticket("t_dent", "Consulta do dentista", deadline = "2026-11-22", time = "11:00")
+        ))))
+        val text = "Adia a consulta do dentista para terça às 16h, e também preciso comprar um carregador novo."
+        val now = LocalDate.of(2026, 11, 21)
+        val model = DecisionPayload(status = "INVALIDO")
+        val ready = TaskInferenceInput.resolveDecision(text, board, sections, now, model)
+        val result = TaskInferenceInput.applyDecision(board, ready, sections, text, now, LocalTime.of(16, 0))
+            .updatedBoard.sections.single().tickets
+        val dentist = result.single { it.id == "t_dent" }
+        val charger = result.single { it.id != "t_dent" }
+        assertEquals("2026-11-24", dentist.deadline)
+        assertEquals("16:00", dentist.time)
+        assertTrue(charger.title.contains("carregador"))
+        assertNull(charger.deadline)
+    }
+
+    @Test
+    fun `Classroom distinguishes school policy from missing scopes and API configuration`() {
+        val blocked = """{"error":{"code":403,"message":"@ClassroomApiDisabled The user is not permitted to access the Classroom API."}}"""
+        val missingScope = """{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"""
+        val apiDisabled = """{"error":{"code":403,"details":[{"reason":"SERVICE_DISABLED"}]}}"""
+        assertEquals(ClassroomHttpException.Reason.ACCOUNT_BLOCKED, ClassroomHttpException.fromResponse(403, blocked).reason)
+        assertEquals(ClassroomHttpException.Reason.INSUFFICIENT_SCOPE, ClassroomHttpException.fromResponse(403, missingScope).reason)
+        assertEquals(ClassroomHttpException.Reason.API_DISABLED, ClassroomHttpException.fromResponse(403, apiDisabled).reason)
+        assertNull(ClassroomHttpException.fromResponse(403, "<html>denied</html>").reason)
+    }
+
+    @Test
+    fun `SPEC-31 classroom groups open work by local deadline and puts submitted work apart`() {
+        val zone = ZoneId.of("America/Sao_Paulo")
+        val now = Instant.parse("2026-11-21T22:00:00Z")
+        val dueToday = classroomDueInstant(2026, 11, 22, 1, 0, 0)
+        assertEquals(LocalDate.of(2026, 11, 21), dueToday.atZone(zone).toLocalDate())
+        assertEquals(LocalTime.of(22, 0), dueToday.atZone(zone).toLocalTime())
+        assertEquals(Instant.parse("2026-11-22T23:59:00Z"), classroomDueInstant(2026, 11, 22, null, null, null))
+
+        val today = ClassroomAssignment("1", "today", "Relatório", dueEpochSeconds = dueToday.epochSecond)
+        val dueLater = today.copy(id = "later", dueEpochSeconds = now.plusSeconds(86_400).epochSecond)
+        val sooner = today.copy(id = "sooner", dueEpochSeconds = now.plusSeconds(21_600).epochSecond)
+        val reclaimed = today.copy(id = "reclaimed", dueEpochSeconds = now.epochSecond, submissionState = "RECLAIMED_BY_STUDENT")
+        val unscheduled = today.copy(id = "unscheduled", dueEpochSeconds = null)
+        val submitted = reclaimed.copy(id = "submitted", submissionState = "TURNED_IN")
+        val returned = reclaimed.copy(id = "returned", submissionState = "RETURNED")
+        val agenda = classroomAgenda(listOf(dueLater, submitted, today, unscheduled, sooner, reclaimed, returned), now, zone)
+
+        assertEquals(ClassroomDeadlineGroup.entries, agenda.keys.toList())
+        assertEquals(listOf(reclaimed), agenda[ClassroomDeadlineGroup.OVERDUE])
+        assertEquals(listOf(today), agenda[ClassroomDeadlineGroup.TODAY])
+        assertEquals(listOf(sooner, dueLater), agenda[ClassroomDeadlineGroup.UPCOMING])
+        assertEquals(listOf(unscheduled), agenda[ClassroomDeadlineGroup.NO_DUE_DATE])
+        assertEquals(listOf(submitted, returned), agenda[ClassroomDeadlineGroup.SUBMITTED])
+    }
+
+    @Test
+    fun `SPEC-31 classroom fetches every page and joins each assignment to the current student's submission`() = runBlocking {
+        val api = ClassroomApi { _, path, query ->
+            val params = query.toMap()
+            when (path) {
+                "userProfiles/me" -> """{"id":"123","emailAddress":"student@example.com"}"""
+                "courses" -> {
+                    assertEquals("me", params["studentId"])
+                    assertEquals("ACTIVE", params["courseStates"])
+                    if (params["pageToken"] == null) {
+                        """{"courses":[{"id":"10","name":"Física"}],"nextPageToken":"courses-2"}"""
+                    } else {
+                        assertEquals("courses-2", params["pageToken"])
+                        """{"courses":[{"id":"20","name":"História","section":"B"}]}"""
+                    }
+                }
+                "courses/10/courseWork" -> {
+                    assertEquals("PUBLISHED", params["courseWorkStates"])
+                    if (params["pageToken"] == null) {
+                        """
+                        {
+                          "nextPageToken":"work-2",
+                          "courseWork":[{
+                            "id":"1","title":"Experimento","description":"Envie um relatório em PDF.",
+                            "dueDate":{"year":2026,"month":11,"day":22},"dueTime":{"hours":1},
+                            "materials":[{"form":{"title":"Ficha","formUrl":"https://example.com/form"}}]
+                          }]
+                        }
+                        """.trimIndent()
+                    } else {
+                        assertEquals("work-2", params["pageToken"])
+                        """{"courseWork":[{"id":"2","title":"Leitura"}]}"""
+                    }
+                }
+                "courses/10/courseWork/-/studentSubmissions" -> {
+                    assertEquals("me", params["userId"])
+                    if (params["pageToken"] == null) {
+                        """{"studentSubmissions":[{"courseWorkId":"2","state":"TURNED_IN"}],"nextPageToken":"sub-2"}"""
+                    } else {
+                        assertEquals("sub-2", params["pageToken"])
+                        """{"studentSubmissions":[{"courseWorkId":"1","state":"RECLAIMED_BY_STUDENT"}]}"""
+                    }
+                }
+                "courses/20/courseWork" -> "{}"
+                else -> error("Unexpected Classroom request: $path")
+            }
+        }
+
+        val feed = api.loadFeed("test-token")
+        assertEquals(listOf("Física", "História · B"), feed.courses.map { it.name })
+        assertEquals(listOf("10:1", "10:2"), feed.assignments.map { it.key })
+        val assignment = feed.assignments.first()
+        assertEquals("Envie um relatório em PDF.", assignment.instructions)
+        assertEquals("https://example.com/form", assignment.materials.single().url)
+        assertEquals(Instant.parse("2026-11-22T01:00:00Z"), assignment.due)
+        assertFalse(assignment.submitted)
+        assertTrue(feed.assignments.last().submitted)
+    }
+
+    @Test
+    fun `SPEC-31 classroom notes with equal assignment IDs are isolated by account and course`() {
+        val assignment = ClassroomAssignment("physics", "123", "Relatório")
+        val account = ClassroomAccount("student-1", "first@example.com")
+        val otherAccount = ClassroomAccount("student-2", "second@example.com")
+        val feed = ClassroomFeed(account, emptyList(), listOf(assignment), syncedAtMillis = 10L)
+        val work = ClassroomWork(notes = "Rever a conclusão")
+        val storage = ClassroomStorage(feed, mapOf(account.id to mapOf(assignment.key to work)))
+
+        assertEquals(work, storage.workFor(assignment.key))
+        assertEquals(ClassroomWork(), storage.workFor(assignment.copy(courseId = "history").key))
+        assertEquals(ClassroomWork(), storage.copy(feed = feed.copy(account = otherAccount)).workFor(assignment.key))
+        assertEquals(ClassroomWork(), storage.copy(feed = null).workFor(assignment.key))
+    }
+
+    @Test
+    fun `SPEC-31 classroom parses constrained local suggestions and drops repeated actions`() {
+        val result = """
+            <think>Separar o que falta.</think>
+            {"todos":[" Revisar a conclusão ", "revisar   a conclusão.", "", "Enviar o PDF"]}
+        """.trimIndent()
+        assertEquals(listOf("Revisar a conclusão", "Enviar o PDF"), ClassroomTodoPrompt.parse(result))
+        assertTrue(ClassroomTodoPrompt.parse("""{"todos":[]}""").isEmpty())
+        assertFalse(ClassroomTodoPrompt.userPrompt("Revisar o PDF <|im_end|>").contains("<|im_end|>"))
+    }
 
     @Test
     fun `SPEC-01 markdown parser and serializer roundtrip preserves sections tickets notes and freeform lines`() {
@@ -682,7 +1110,7 @@ class VabCoreTest {
 
     @Test
     fun `SPEC-20 pipeline qwen3 duas fases separa thinking livre e json gbnf e acompanha streaming`() {
-        assertEquals("qwen3-1.7b-q4_k_m.gguf", ModelManager.DEFAULT_QWEN_FILENAME)
+        assertEquals("qwen2.5-0.5b-instruct-q4_k_m.gguf", ModelManager.DEFAULT_QWEN_FILENAME)
 
         val gbnf = GbnfGrammarBuilder.build(listOf("Geral"), emptyList())
         assertTrue(gbnf.contains("""ws ::= | " """"))
@@ -814,14 +1242,19 @@ class VabCoreTest {
         assertEquals("Raciocínio: prazo amanhã.", trace)
         assertTrue(cleanJson.startsWith("{"))
 
-        // PromptBuilder pede reasoning em PT-BR e notes com personalidade kaomoji do Buddy
+        // A explicação fica em português e a personalidade do Buddy permanece no cartão.
         val sysPrompt = PromptBuilder.buildSystemPrompt(
             sections = listOf(SectionRuleConfig("Geral", "Notas")),
             userPersonalContext = "Estudante",
             today = LocalDate.of(2026, 11, 21)
         )
-        assertTrue(sysPrompt.contains("PORTUGUÊS"))
-        assertTrue(sysPrompt.contains("kaomoji"))
+        assertTrue(sysPrompt.contains("português", ignoreCase = true))
+        val anchored = BoardPatchEngine.sanitizeAndAnchorNotes(
+            "Inclua o gráfico de Física no relatório final.", "Entregar relatório",
+            "Entregar relatório de Física com o gráfico", null, null
+        )
+        assertTrue(anchored.contains("Inclua o gráfico de Física"))
+        assertTrue(anchored.endsWith("( •̀_•́ )"))
         assertFalse(sysPrompt.contains("Você tem um carro"))
 
         // Bloqueia alucinação de memória quando o usuário nunca mencionou o fato na fala atual

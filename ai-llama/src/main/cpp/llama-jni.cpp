@@ -17,6 +17,32 @@ namespace {
 std::once_flag g_backend_once;
 std::atomic<bool> g_cancel_requested{false};
 
+struct JsonObjectBoundary {
+    int depth = 0;
+    bool quoted = false;
+    bool escaped = false;
+
+    size_t append(std::string &out, const char *piece, size_t length) {
+        for (size_t i = 0; i < length; ++i) {
+            const char ch = piece[i];
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (ch == '\\') escaped = true;
+                else if (ch == '"') quoted = false;
+            } else if (ch == '"') {
+                quoted = true;
+            } else if (ch == '{') {
+                ++depth;
+            } else if (ch == '}' && depth > 0 && --depth == 0) {
+                out.append(piece, i + 1);
+                return i + 1;
+            }
+        }
+        out.append(piece, length);
+        return 0;
+    }
+};
+
 void ensure_backend_initialized() {
     std::call_once(g_backend_once, []() {
         std::setlocale(LC_NUMERIC, "C");
@@ -235,22 +261,27 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
     // Otimizado para os 4 núcleos Cortex-A78 do Exynos 1380 (Galaxy A54)
     const int32_t threads = std::max(1, std::min(static_cast<int32_t>(nThreads), 4));
 
-    // Limita o prompt a no máximo 2048 tokens para impedir OOM de KV cache
-    if (n_prompt > 2048) {
-        prompt_tokens.resize(2048);
+    // Keep the whole current request and reserve space for both generation phases.
+    constexpr int32_t max_prompt_tokens = 4096;
+    if (n_prompt > max_prompt_tokens) {
+        LOGE("Prompt exceeds inference budget: %d > %d tokens", n_prompt, max_prompt_tokens);
+        return env->NewStringUTF("__VAB_ERROR__:PROMPT_TOO_LONG");
     }
-    const int32_t capped_prompt = static_cast<int32_t>(prompt_tokens.size());
-    const int32_t max_batch = 512;
+
+    const int32_t max_batch = std::min(256, n_prompt);
+    const int32_t required_ctx = n_prompt + think_budget + n_predict + 32;
+    const int32_t padded_ctx = ((required_ctx + 255) / 256) * 256;
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(std::min(3072, std::max(1536, capped_prompt + think_budget + n_predict + 128)));
+    cparams.n_ctx = static_cast<uint32_t>(padded_ctx);
+    cparams.abort_callback = [](void *) { return g_cancel_requested.load(std::memory_order_relaxed); };
     cparams.n_batch = static_cast<uint32_t>(max_batch);
-    cparams.n_ubatch = 256;
+    cparams.n_ubatch = static_cast<uint32_t>(std::min(128, max_batch));
     cparams.n_threads = threads;
     cparams.n_threads_batch = threads;
 
     LOGI("Context init: n_prompt=%d (raw=%d) think_budget=%d n_predict=%d n_ctx=%u threads=%d is_thinking=%d",
-         capped_prompt, n_prompt, think_budget, n_predict, cparams.n_ctx, threads, is_thinking_model ? 1 : 0);
+         n_prompt, n_prompt, think_budget, n_predict, cparams.n_ctx, threads, is_thinking_model ? 1 : 0);
 
     llama_context *ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -345,11 +376,14 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
         emit_partial_callback(env, streamCallback, onPartialMethod, "__VAB_STAGE__:JSON");
         auto sparams = llama_sampler_chain_default_params();
         llama_sampler *smpl = llama_sampler_chain_init(sparams);
+        bool constrained = false;
+        JsonObjectBoundary json_boundary;
 
         if (!gbnf_str.empty()) {
             llama_sampler *grammar_smpl = llama_sampler_init_grammar(vocab, gbnf_str.c_str(), "root");
             if (grammar_smpl != nullptr) {
                 llama_sampler_chain_add(smpl, grammar_smpl);
+                constrained = true;
             } else {
                 LOGE("Failed to parse GBNF grammar! Falling back without grammar.");
             }
@@ -376,13 +410,16 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
             char piece[256];
             const int32_t piece_len = llama_token_to_piece(vocab, token_id, piece, sizeof(piece), 0, false);
             if (piece_len > 0) {
-                json_out.append(piece, static_cast<size_t>(piece_len));
-                if (step % 2 == 0) {
+                const auto length = static_cast<size_t>(piece_len);
+                const bool complete = constrained && json_boundary.append(json_out, piece, length) > 0;
+                if (!constrained) json_out.append(piece, length);
+                if (step % 2 == 0 || complete) {
                     const std::string stream_payload = is_thinking_model
                         ? ("<think>\n" + think_out + "\n</think>\n" + json_out)
                         : json_out;
                     emit_partial_callback(env, streamCallback, onPartialMethod, stream_payload);
                 }
+                if (complete) break;
             }
 
             if (step + 1 >= n_predict || n_pos + 1 >= ctx_limit) {

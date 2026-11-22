@@ -136,9 +136,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun createManualNote(sectionName: String, title: String, notes: String = "") {
-        viewModelScope.launch {
-            app.boardRepository.createManualNote(sectionName, title, notes)
-        }
+        app.queueOrchestrator.enqueueManualNote(sectionName, title, notes)
     }
 
     fun setRawEditorLocked(locked: Boolean) {
@@ -285,6 +283,10 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelQueueItem(itemId: Long) {
         app.queueOrchestrator.cancelItem(itemId)
+    }
+
+    internal fun chooseTask(itemId: Long, expectedReview: String, targetId: String?) {
+        app.queueOrchestrator.chooseTask(itemId, expectedReview, targetId)
     }
 
     fun clearHistory() {
