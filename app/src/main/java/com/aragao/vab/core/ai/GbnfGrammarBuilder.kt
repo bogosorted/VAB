@@ -12,7 +12,8 @@ object GbnfGrammarBuilder {
      */
     fun build(
         sectionNames: List<String>,
-        openTicketIds: List<String>
+        openTicketIds: List<String>,
+        maxOperations: Int = 6
     ): String {
         val safeSections = sectionNames
             .map { it.trim() }
@@ -58,7 +59,13 @@ object GbnfGrammarBuilder {
             appendLine("""decision-body ::= valid-body | invalid-body""")
             appendLine("""valid-body ::= "\"status\"" ws ":" ws "\"VALIDO\"" ws "," ws "\"invalid_reason\"" ws ":" ws "null" ws "," ws "\"operations\"" ws ":" ws "[" ws op-list ws "]" """)
             appendLine("""invalid-body ::= "\"status\"" ws ":" ws "\"INVALIDO\"" ws "," ws "\"invalid_reason\"" ws ":" ws reason-str ws "," ws "\"operations\"" ws ":" ws "[]" """)
-            appendLine("""op-list ::= operation (ws "," ws operation){0,5}""")
+            val extraOps = (maxOperations.coerceIn(1, 6) - 1)
+            val opListRule = if (extraOps <= 0) {
+                "operation"
+            } else {
+                "operation (ws \",\" ws operation){0,$extraOps}"
+            }
+            appendLine("""op-list ::= $opListRule""")
             appendLine("""operation ::= $operationRule""")
             appendLine(
                 """create-op ::= "{" ws "\"op\"" ws ":" ws "\"create\"" ws "," ws "\"section\"" ws ":" ws section-enum ws "," ws "\"priority\"" ws ":" ws priority-enum ws "," ws "\"title\"" ws ":" ws title-str ws "," ws "\"deadline\"" ws ":" ws deadline-val ws "," ws "\"time\"" ws ":" ws time-val ws "," ws "\"reminder_hours\"" ws ":" ws reminder-val ws "," ws "\"notes\"" ws ":" ws note-str ws "}""""

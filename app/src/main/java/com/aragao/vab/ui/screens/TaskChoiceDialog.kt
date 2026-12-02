@@ -28,14 +28,21 @@ internal fun TaskChoiceDialog(
         runCatching { Json.decodeFromString<TaskDecision>(item.rawDecisionJson) }.getOrNull()
     }
     val review = plan?.reviews?.firstOrNull()
-    val canCreate = review != null && plan.payload.operations[review.operationIndex].op == "create"
+    val reviewOp = review?.let { plan.payload.operations.getOrNull(it.operationIndex)?.op }
+    val canCreate = reviewOp == "create"
+    val dialogTitle = when (reviewOp) {
+        "create" -> "Já existe uma tarefa parecida"
+        "complete" -> "Qual tarefa concluir?"
+        "update" -> "Qual tarefa atualizar?"
+        else -> "Qual tarefa você quis dizer?"
+    }
     val colors = VabTheme.colors
     AlertDialog(
         onDismissRequest = {},
         containerColor = colors.cardSurface,
         titleContentColor = colors.inkPrimary,
         textContentColor = colors.inkMuted,
-        title = { Text(if (canCreate) "Já existe uma tarefa parecida" else "Qual tarefa você quis dizer?") },
+        title = { Text(dialogTitle) },
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                 if (review == null) {

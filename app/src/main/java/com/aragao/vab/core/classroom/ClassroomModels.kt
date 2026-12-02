@@ -45,7 +45,12 @@ data class ClassroomFeed(
 data class ClassroomTodo(val id: String, val text: String, val done: Boolean = false)
 
 @Serializable
-data class ClassroomWork(val notes: String = "", val todos: List<ClassroomTodo> = emptyList())
+data class ClassroomWork(
+    val notes: String = "",
+    val todos: List<ClassroomTodo> = emptyList(),
+    val priority: String? = null,
+    val doneLocally: Boolean = false
+)
 
 enum class ClassroomDeadlineGroup {
     OVERDUE, TODAY, UPCOMING, NO_DUE_DATE, SUBMITTED
@@ -83,4 +88,31 @@ fun classroomAgenda(
     return ClassroomDeadlineGroup.entries.mapNotNull { group ->
         groups[group]?.let { group to it.sortedWith(byDue) }
     }.toMap()
+}
+
+/**
+ * Ordem da aba Classroom no quadro principal:
+ * 1) Sem data prevista primeiro;
+ * 2) Hoje e próximas em ordem cronológica crescente;
+ * 3) Atrasadas por último (em ordem cronológica crescente).
+ * Ignora atividades já entregues/devolvidas.
+ */
+fun classroomTabOrdered(
+    assignments: List<ClassroomAssignment>,
+    now: Instant,
+    zone: ZoneId,
+    doneKeys: Set<String> = emptySet()
+): List<Pair<ClassroomDeadlineGroup, ClassroomAssignment>> {
+    val grouped = classroomAgenda(assignments, now, zone)
+    val order = listOf(
+        ClassroomDeadlineGroup.NO_DUE_DATE,
+        ClassroomDeadlineGroup.TODAY,
+        ClassroomDeadlineGroup.UPCOMING,
+        ClassroomDeadlineGroup.OVERDUE
+    )
+    val all = order.flatMap { group ->
+        grouped[group].orEmpty().map { assignment -> group to assignment }
+    }
+    val (done, open) = all.partition { (_, assignment) -> assignment.key in doneKeys }
+    return open + done
 }

@@ -1,4 +1,6 @@
 .gradle/
+.kotlin/
+*.kate-swp
 build/
 **/build/
 **/.cxx/

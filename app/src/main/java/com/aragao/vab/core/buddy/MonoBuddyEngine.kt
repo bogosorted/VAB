@@ -52,9 +52,9 @@ data class FacePlacement(
  */
 object MonoBuddyEngine {
 
-    const val COLOR_DEEP_CYAN = 0xFF174550.toInt()
-    const val COLOR_CLAY_ORANGE = 0xFFE07A4B.toInt()
-    const val COLOR_PETROL_NIGHT = 0xFF0A0D10.toInt()
+    const val COLOR_DEEP_CYAN = 0xFF1C1E26.toInt()
+    const val COLOR_CLAY_ORANGE = 0xFFF08A4B.toInt()
+    const val COLOR_PETROL_NIGHT = 0xFF0A0B0E.toInt()
     const val COLOR_MIST_BG = 0xFFE2E6DC.toInt()
     const val COLOR_WHITE_OUTLINE = 0xFFFFFFFF.toInt()
 

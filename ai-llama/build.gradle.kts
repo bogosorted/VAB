@@ -18,9 +18,10 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden")
-                cFlags += listOf("-O3", "-fvisibility=hidden")
+                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG", "-fvisibility=hidden")
+                cFlags += listOf("-O3", "-DNDEBUG", "-fvisibility=hidden")
                 arguments += listOf(
+                    "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_shared",
                     "-DBUILD_SHARED_LIBS=OFF",
                     "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"

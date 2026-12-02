@@ -1,5 +1,6 @@
 package com.aragao.vab.llama
 
+import android.os.Process
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -56,7 +57,14 @@ class LlamaEngine {
             if (!modelFile.exists() || modelFile.length() == 0L) {
                 return@withContext false
             }
-            modelPtr = LlamaJni.nativeLoadModel(modelFile.absolutePath)
+            val prevPrio = runCatching { Process.getThreadPriority(Process.myTid()) }
+                .getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
+            try {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                modelPtr = LlamaJni.nativeLoadModel(modelFile.absolutePath)
+            } finally {
+                runCatching { Process.setThreadPriority(prevPrio) }
+            }
             if (modelPtr != 0L) {
                 loadedPath = modelFile.absolutePath
                 true
@@ -76,7 +84,9 @@ class LlamaEngine {
     ): String = mutex.withLock {
         withContext(Dispatchers.Default) {
             if (modelPtr == 0L) return@withContext ""
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            // Executa devagar e suave em 2 threads de baixa prioridade para nunca travar a tela nem outros apps
+            val cores = Runtime.getRuntime().availableProcessors()
+            val threads = if (cores >= 4) 2 else cores.coerceIn(1, 2)
             val cb = onPartialOutput?.let { listener ->
                 object : PartialStreamCallback {
                     override fun onPartialBytes(bytes: ByteArray) {
@@ -85,16 +95,23 @@ class LlamaEngine {
                     }
                 }
             }
-            LlamaJni.nativeGenerateConstrainedJson(
-                modelPtr = modelPtr,
-                systemPrompt = systemPrompt,
-                userPrompt = userPrompt,
-                grammar = gbnfGrammar,
-                maxTokens = maxTokens,
-                temperature = temperature,
-                nThreads = threads,
-                streamCallback = cb
-            ).trim()
+            val prevPrio = runCatching { Process.getThreadPriority(Process.myTid()) }
+                .getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
+            try {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                LlamaJni.nativeGenerateConstrainedJson(
+                    modelPtr = modelPtr,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    grammar = gbnfGrammar,
+                    maxTokens = maxTokens,
+                    temperature = temperature,
+                    nThreads = threads,
+                    streamCallback = cb
+                ).trim()
+            } finally {
+                runCatching { Process.setThreadPriority(prevPrio) }
+            }
         }
     }
 

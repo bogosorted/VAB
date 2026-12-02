@@ -3,7 +3,13 @@ package com.aragao.vab.core.markdown
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import com.aragao.vab.core.classroom.ClassroomAssignment
+import com.aragao.vab.core.classroom.ClassroomFeed
+import com.aragao.vab.core.classroom.ClassroomWork
 import com.aragao.vab.data.settings.SettingsRepository
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,6 +28,59 @@ class BoardRepository(
 ) {
     companion object {
         const val BOARD_FILENAME = "vab_board.md"
+        const val ALL_TASKS_SECTION_KEY = "__vab_all_tasks_tab__"
+        const val UNCLASSIFIED_SECTION_NAME = "Sem definição"
+        const val CLASSROOM_SECTION_NAME = "Classroom"
+        private val HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
+        fun classroomTicketId(assignmentKey: String): String {
+            val hash = assignmentKey.hashCode().toUInt().toString(16).padStart(8, '0')
+            return "cr_$hash"
+        }
+
+        fun buildClassroomTicket(
+            assignment: ClassroomAssignment,
+            courseName: String,
+            work: ClassroomWork? = null,
+            now: Instant = Instant.now(),
+            zone: ZoneId = ZoneId.systemDefault()
+        ): Ticket {
+            val id = classroomTicketId(assignment.key)
+            val due = assignment.due
+            val today = now.atZone(zone).toLocalDate()
+            val dueLocal = due?.atZone(zone)
+            val priority = when {
+                !work?.priority.isNullOrBlank() -> Priority.fromString(work?.priority)
+                due == null -> Priority.P3
+                !due.isAfter(now) || dueLocal!!.toLocalDate() == today -> Priority.P1
+                else -> Priority.P2
+            }
+            val cleanCourse = courseName.trim()
+            val cleanInstructions = assignment.instructions.replace(Regex("\\s+"), " ").trim().take(160)
+            val cleanWorkNotes = work?.notes.orEmpty().replace(Regex("\\s+"), " ").trim().take(160)
+            val noteParts = listOf(cleanCourse, cleanWorkNotes.ifEmpty { cleanInstructions })
+                .filter { it.isNotBlank() }
+                .distinct()
+            val subTodos = work?.todos.orEmpty().mapIndexed { idx, todo ->
+                TicketSubTodo(
+                    id = "${id}_st_$idx",
+                    text = MarkdownParser.sanitizeSubTodoText(todo.text),
+                    done = todo.done
+                )
+            }.filter { it.text.isNotEmpty() }
+
+            return Ticket(
+                id = id,
+                title = MarkdownParser.sanitizeTicketTitle(assignment.title).ifBlank { "Atividade do Classroom" },
+                priority = priority,
+                completed = work?.doneLocally == true,
+                deadline = dueLocal?.toLocalDate()?.toString(),
+                time = dueLocal?.toLocalTime()?.format(HHMM_FORMATTER),
+                reminderHours = if (dueLocal != null) 60 else 0,
+                notes = noteParts.joinToString(" • "),
+                subTodos = subTodos
+            )
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -124,7 +183,14 @@ class BoardRepository(
 
     private suspend fun writeBoard(updatedBoard: MarkdownBoard, sortTickets: Boolean): String = withContext(Dispatchers.IO) {
         val settings = settingsRepository.getSnapshot()
-        val serialized = MarkdownParser.serialize(updatedBoard, sortTickets = sortTickets)
+        val cleanedBoard = updatedBoard.copy(
+            sections = updatedBoard.sections.filterNot { sec ->
+                sec.name.equals(UNCLASSIFIED_SECTION_NAME, ignoreCase = true) &&
+                    sec.tickets.isEmpty() &&
+                    sec.freeformLines.isEmpty()
+            }
+        )
+        val serialized = MarkdownParser.serialize(cleanedBoard, sortTickets = sortTickets)
         internalBoardFile.writeText(serialized)
         settings.externalSafTreeUri?.let { writeExternalSafFile(it, serialized) }
 
@@ -150,6 +216,56 @@ class BoardRepository(
             sec.copy(tickets = sec.tickets.filterNot { it.id == ticketId })
         }
         saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun clearCompletedInSection(sectionName: String) {
+        val current = _board.value
+        val clearAll = sectionName == ALL_TASKS_SECTION_KEY
+        val updatedSections = current.sections.map { sec ->
+            if (clearAll || sec.name.equals(sectionName, ignoreCase = true)) {
+                sec.copy(tickets = sec.tickets.filterNot { it.completed })
+            } else {
+                sec
+            }
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun addInstantTicket(
+        sectionName: String,
+        title: String,
+        notes: String = "",
+        priority: Priority = Priority.PENDING
+    ): Ticket? = fileMutex.withLock {
+        val cleanTitle = MarkdownParser.sanitizeTicketTitle(title).ifBlank { return@withLock null }
+        val cleanNotes = notes.replace(Regex("[\r\n]+"), " ").trim()
+        val targetName = sectionName.trim().ifBlank { UNCLASSIFIED_SECTION_NAME }
+        val current = _board.value
+        val existingSection = current.sections.firstOrNull { it.name.equals(targetName, ignoreCase = true) }
+        val existingIds = current.sections.asSequence().flatMap { it.tickets.asSequence() }.map { it.id }.toSet()
+        var nextId: String
+        do {
+            nextId = "t_" + java.util.UUID.randomUUID().toString().replace("-", "").take(4)
+        } while (nextId in existingIds)
+        val newTicket = Ticket(
+            id = nextId,
+            title = cleanTitle,
+            priority = priority,
+            notes = cleanNotes
+        )
+        val updatedSections = if (existingSection != null) {
+            current.sections.map { sec ->
+                if (sec.name.equals(existingSection.name, ignoreCase = true)) {
+                    sec.copy(tickets = listOf(newTicket) + sec.tickets)
+                } else {
+                    sec
+                }
+            }
+        } else {
+            current.sections + BoardSection(name = targetName, tickets = listOf(newTicket))
+        }
+        writeBoard(current.copy(sections = updatedSections), sortTickets = true)
+        newTicket
     }
 
     suspend fun updateTicketInline(
@@ -180,7 +296,7 @@ class BoardRepository(
 
     suspend fun updateTicketSchedule(ticketId: String, deadline: String?, time: String? = null, reminderHours: Int) {
         val cleanDeadline = deadline?.trim()?.takeIf { it.matches(Regex("""\d{4}-\d{2}-\d{2}""")) }
-        val cleanTime = time?.trim()?.takeIf { it.matches(Regex("""([01]\d|2[0-3]):[0-5]\d""")) }
+        val cleanTime = TicketScheduleHelper.normalizeTypedTime(time)
         val cleanReminder = if (cleanDeadline == null && cleanTime == null) {
             0
         } else if (reminderHours in listOf(0, 15, 30, 60, 120, 1440)) {
@@ -204,6 +320,110 @@ class BoardRepository(
             sec.copy(tickets = MarkdownParser.sortSectionTickets(updatedTickets))
         }
         saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun addTicketSubTodo(ticketId: String, text: String) {
+        val clean = MarkdownParser.sanitizeSubTodoText(text).ifBlank { return }
+        val current = _board.value
+        val updatedSections = current.sections.map { sec ->
+            val updatedTickets = sec.tickets.map { t ->
+                if (t.id == ticketId) {
+                    val nextId = "${t.id}_st_${t.subTodos.size}_${System.currentTimeMillis()}"
+                    t.copy(subTodos = t.subTodos + TicketSubTodo(id = nextId, text = clean, done = false))
+                } else {
+                    t
+                }
+            }
+            sec.copy(tickets = updatedTickets)
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun toggleTicketSubTodo(ticketId: String, subTodoId: String, done: Boolean) {
+        val current = _board.value
+        val updatedSections = current.sections.map { sec ->
+            val updatedTickets = sec.tickets.map { t ->
+                if (t.id == ticketId) {
+                    t.copy(subTodos = t.subTodos.map { if (it.id == subTodoId) it.copy(done = done) else it })
+                } else {
+                    t
+                }
+            }
+            sec.copy(tickets = updatedTickets)
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun removeTicketSubTodo(ticketId: String, subTodoId: String) {
+        val current = _board.value
+        val updatedSections = current.sections.map { sec ->
+            val updatedTickets = sec.tickets.map { t ->
+                if (t.id == ticketId) {
+                    t.copy(subTodos = t.subTodos.filterNot { it.id == subTodoId })
+                } else {
+                    t
+                }
+            }
+            sec.copy(tickets = updatedTickets)
+        }
+        saveBoard(current.copy(sections = updatedSections))
+    }
+
+    suspend fun importClassroomFeed(
+        feed: ClassroomFeed,
+        workMap: Map<String, ClassroomWork> = emptyMap()
+    ): Int = fileMutex.withLock {
+        val current = _board.value
+        val existingIds = current.sections
+            .asSequence()
+            .flatMap { it.tickets.asSequence() }
+            .map { it.id }
+            .toSet()
+
+        val courseNames = feed.courses.associate { it.id to it.name }
+        val now = Instant.now()
+        val zone = ZoneId.systemDefault()
+
+        val toAdd = feed.assignments
+            .filterNot { it.submitted }
+            .mapNotNull { assignment ->
+                val ticket = buildClassroomTicket(
+                    assignment = assignment,
+                    courseName = courseNames[assignment.courseId].orEmpty(),
+                    work = workMap[assignment.key],
+                    now = now,
+                    zone = zone
+                )
+                if (ticket.id in existingIds) null else ticket
+            }
+
+        if (toAdd.isEmpty()) return@withLock 0
+
+        val currentSettings = settingsRepository.getSnapshot()
+        if (currentSettings.sections.none { it.name.equals(CLASSROOM_SECTION_NAME, ignoreCase = true) }) {
+            settingsRepository.updateSections(
+                currentSettings.sections + SectionRuleConfig(
+                    name = CLASSROOM_SECTION_NAME,
+                    description = "Atividades, trabalhos e prazos importados do Google Classroom."
+                )
+            )
+        }
+
+        val hasClassroomSection = current.sections.any { it.name.equals(CLASSROOM_SECTION_NAME, ignoreCase = true) }
+        val updatedSections = if (hasClassroomSection) {
+            current.sections.map { sec ->
+                if (sec.name.equals(CLASSROOM_SECTION_NAME, ignoreCase = true)) {
+                    sec.copy(tickets = sec.tickets + toAdd)
+                } else {
+                    sec
+                }
+            }
+        } else {
+            current.sections + BoardSection(name = CLASSROOM_SECTION_NAME, tickets = toAdd)
+        }
+
+        writeBoard(current.copy(sections = updatedSections), sortTickets = true)
+        toAdd.size
     }
 
     suspend fun syncConfiguredSectionsToBoard(sections: List<SectionRuleConfig>) {

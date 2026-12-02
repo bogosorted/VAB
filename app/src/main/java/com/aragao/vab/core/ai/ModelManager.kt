@@ -1,5 +1,6 @@
 package com.aragao.vab.core.ai
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Environment
 import com.aragao.vab.llama.LlamaEngine
@@ -28,7 +29,7 @@ enum class AiInferenceStage(
     val detailLabel: String
 ) {
     IDLE(0, "Descansando", "Descansando • memória livre"),
-    LOADING_MODEL(1, "1/4 Modelo", "Etapa 1/4 • Carregando modelo Qwen3..."),
+    LOADING_MODEL(1, "1/4 Modelo", "Etapa 1/4 • Carregando Qwen3 1.7B (modo leve)..."),
     PREFILL(2, "2/4 Lendo", "Etapa 2/4 • Lendo pedido, memórias e calendário..."),
     THINKING(3, "3/4 Pensando", "Etapa 3/4 • Raciocinando em português..."),
     STRUCTURING_JSON(4, "4/4 Montando", "Etapa 4/4 • Estruturando nota final...")
@@ -50,9 +51,17 @@ data class ModelRuntimeStatus(
 class ModelManager(private val context: Context) {
 
     companion object {
-        const val DEFAULT_QWEN_FILENAME = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        const val DEFAULT_QWEN_FILENAME = "Qwen3-1.7B-Q4_K_M.gguf"
+        const val DEFAULT_QWEN_DISPLAY_NAME = "Qwen3 1.7B (Q4 • Offline)"
+        const val DEFAULT_QWEN_DOWNLOAD_URL =
+            "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+        const val DEFAULT_QWEN_EXPECTED_BYTES = 1_107_409_472L
+        const val LEGACY_QWEN_3B_FILENAME = "qwen2.5-3b-instruct-q3_k_m.gguf"
+        const val LEGACY_QWEN_15B_FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        const val LEGACY_QWEN_ASSET = "qwen-default.gguf"
         const val DEFAULT_QWEN_ASSET = DEFAULT_QWEN_FILENAME
-        private const val DEFAULT_QWEN_SIZE = 491_400_032L
+        private const val MIN_VALID_QWEN_SIZE = 100_000_000L
+        private const val MIN_SAFE_AVAILABLE_RAM_BYTES = 350L * 1024L * 1024L
         const val DEFAULT_WHISPER_ASSET = "whisper-default.bin"
         const val DEFAULT_WHISPER_FILENAME = "whisper-small-q8_0.bin"
         const val RELEASE_IMMEDIATELY_ON_IDLE = true
@@ -77,6 +86,29 @@ class ModelManager(private val context: Context) {
 
     private val modelsDir: File by lazy {
         File(context.filesDir, "models").apply { mkdirs() }
+    }
+
+    fun recommendedModelFile(): File = File(modelsDir, DEFAULT_QWEN_FILENAME)
+
+    fun isRecommendedModelInstalled(): Boolean {
+        val f = recommendedModelFile()
+        if (f.isFile && f.length() >= MIN_VALID_QWEN_SIZE) return true
+        val legacy = File(modelsDir, LEGACY_QWEN_ASSET)
+        return legacy.isFile && legacy.length() == DEFAULT_QWEN_EXPECTED_BYTES
+    }
+
+    fun hasWhisperModel(): Boolean = _runtimeStatus.value.whisperModelFile?.exists() == true
+
+    private suspend fun ensureSafeRamHeadroom(): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        if (!info.lowMemory && info.availMem >= MIN_SAFE_AVAILABLE_RAM_BYTES) return true
+        // Dá uma folga leve ao GC e reavalia uma vez antes de desistir
+        System.gc()
+        delay(600L)
+        am.getMemoryInfo(info)
+        return !info.lowMemory && info.availMem >= MIN_SAFE_AVAILABLE_RAM_BYTES
     }
 
     private suspend fun resolveWhisperModel(customPath: String?): File? = withContext(Dispatchers.IO) {
@@ -119,21 +151,33 @@ class ModelManager(private val context: Context) {
             if (f.exists() && f.length() > 0L) return@withContext f
         }
 
-        val internalFile = File(modelsDir, DEFAULT_QWEN_FILENAME)
-        if (internalFile.length() == DEFAULT_QWEN_SIZE) {
-            return@withContext internalFile
-        }
-
-        if (hasAsset("models/$DEFAULT_QWEN_ASSET")) {
-            _runtimeStatus.value = _runtimeStatus.value.copy(
-                statusMessage = "Preparando Qwen2.5 0.5B offline (1ª vez)..."
-            )
-            if (extractAssetIfPresent("models/$DEFAULT_QWEN_ASSET", internalFile)) {
+        for (candidateName in listOf(DEFAULT_QWEN_FILENAME, LEGACY_QWEN_ASSET, LEGACY_QWEN_15B_FILENAME, LEGACY_QWEN_3B_FILENAME)) {
+            val internalFile = File(modelsDir, candidateName)
+            if (internalFile.isFile && internalFile.length() >= MIN_VALID_QWEN_SIZE) {
                 return@withContext internalFile
             }
         }
 
+        // Aceita qualquer .gguf válido já presente no diretório interno
+        modelsDir.listFiles { file ->
+            file.isFile && file.length() >= MIN_VALID_QWEN_SIZE && file.name.endsWith(".gguf", ignoreCase = true)
+        }?.maxByOrNull { it.length() }?.let { return@withContext it }
+
+        val bundledAssetName = listOf(DEFAULT_QWEN_ASSET, LEGACY_QWEN_15B_FILENAME, LEGACY_QWEN_ASSET)
+            .firstOrNull { hasAsset("models/$it") }
+        if (bundledAssetName != null) {
+            val targetFile = File(modelsDir, bundledAssetName)
+            _runtimeStatus.value = _runtimeStatus.value.copy(
+                statusMessage = "Preparando Qwen offline (1ª vez)..."
+            )
+            if (extractAssetIfPresent("models/$bundledAssetName", targetFile)) {
+                return@withContext targetFile
+            }
+        }
+
         findExternalModelFile(".gguf", DEFAULT_QWEN_FILENAME)
+            ?: findExternalModelFile(".gguf", LEGACY_QWEN_15B_FILENAME)
+            ?: findExternalModelFile(".gguf", LEGACY_QWEN_ASSET)
     }
 
     private fun findExternalModelFile(extension: String, preferredName: String? = null): File? {
@@ -145,13 +189,13 @@ class ModelManager(private val context: Context) {
         )
         if (preferredName != null) {
             searchDirs.asSequence().map { File(it, preferredName) }
-                .firstOrNull { it.isFile && it.length() == DEFAULT_QWEN_SIZE }?.let { return it }
+                .firstOrNull { it.isFile && it.length() >= MIN_VALID_QWEN_SIZE }?.let { return it }
         }
         for (dir in searchDirs) {
             val found = runCatching {
                 dir.listFiles { file ->
-                    file.isFile && file.length() > 1024L && file.name.endsWith(extension, ignoreCase = true)
-                }?.firstOrNull()
+                    file.isFile && file.length() > 10_000_000L && file.name.endsWith(extension, ignoreCase = true)
+                }?.maxByOrNull { it.length() }
             }.getOrNull()
             if (found != null) return found
         }
@@ -222,7 +266,8 @@ class ModelManager(private val context: Context) {
         userPrompt: String,
         gbnfGrammar: String,
         customSlmPath: String?,
-        onPartialJson: ((String) -> Unit)? = null
+        onPartialJson: ((String) -> Unit)? = null,
+        releaseImmediately: Boolean = true
     ): Result<String> = inferenceMutex.withLock {
         activeCancelled.set(false)
         keepAliveJob?.cancel()
@@ -231,10 +276,21 @@ class ModelManager(private val context: Context) {
         }
 
         val modelFile = resolveSlmModel(customSlmPath)
-            ?: return@withLock Result.failure(IllegalStateException("Modelo de IA (.gguf) não encontrado. Importe na aba Buddy ou instale o APK completo."))
+            ?: return@withLock Result.failure(IllegalStateException("Modelo offline Qwen3 1.7B ainda não baixado. Baixe em Configurações ou aguarde o download."))
 
         if (activeCancelled.get()) {
             return@withLock Result.failure(InferenceCancelledException())
+        }
+
+        if (!llamaEngine.isLoaded && !ensureSafeRamHeadroom()) {
+            _runtimeStatus.value = _runtimeStatus.value.copy(
+                slmLoadedInRam = false,
+                inferenceStage = AiInferenceStage.IDLE,
+                statusMessage = "Aguardando memória RAM livre"
+            )
+            return@withLock Result.failure(
+                IllegalStateException("RAM livre baixa no momento. Sua nota P? está salva e pode ser reprocessada em instantes.")
+            )
         }
 
         _runtimeStatus.value = _runtimeStatus.value.copy(
@@ -284,7 +340,9 @@ class ModelManager(private val context: Context) {
             }
         )
 
-        scheduleKeepAliveUnload()
+        if (releaseImmediately) {
+            scheduleKeepAliveUnload()
+        }
         if (activeCancelled.get()) {
             return@withLock Result.failure(InferenceCancelledException())
         }
@@ -293,6 +351,50 @@ class ModelManager(private val context: Context) {
                 Result.failure(IllegalArgumentException("A nota excede o limite do modelo. Divida o texto em anotações menores."))
             jsonOut.isBlank() -> Result.failure(IllegalStateException("Saída JSON vazia retornada pelo SLM"))
             else -> Result.success(jsonOut)
+        }
+    }
+
+    /**
+     * Job leve de segundo plano: gera uma descrição com a personalidade do Buddy reaproveitando
+     * o modelo já quente na RAM (e cancela instantaneamente se o usuário enviar uma nova captura).
+     */
+    suspend fun generateBuddyNote(
+        systemPrompt: String,
+        userPrompt: String,
+        gbnfGrammar: String,
+        customSlmPath: String?
+    ): Result<String> = inferenceMutex.withLock {
+        activeCancelled.set(false)
+        keepAliveJob?.cancel()
+        if (whisperEngine.isLoaded) {
+            whisperEngine.unload()
+        }
+        val modelFile = resolveSlmModel(customSlmPath)
+            ?: return@withLock Result.failure(IllegalStateException("Modelo de IA (.gguf) não encontrado."))
+        if (activeCancelled.get()) {
+            return@withLock Result.failure(InferenceCancelledException())
+        }
+        if (!llamaEngine.ensureLoaded(modelFile)) {
+            return@withLock Result.failure(IllegalStateException("Falha ao inicializar Qwen no llama.cpp"))
+        }
+        if (activeCancelled.get()) {
+            return@withLock Result.failure(InferenceCancelledException())
+        }
+        val jsonOut = llamaEngine.generateConstrainedJson(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            gbnfGrammar = gbnfGrammar,
+            maxTokens = 160,
+            temperature = 0.35f,
+            onPartialOutput = null
+        )
+        if (activeCancelled.get()) {
+            return@withLock Result.failure(InferenceCancelledException())
+        }
+        if (jsonOut.isBlank() || jsonOut.startsWith("__VAB_ERROR__:")) {
+            Result.failure(IllegalStateException("Nota criativa vazia"))
+        } else {
+            Result.success(jsonOut)
         }
     }
 

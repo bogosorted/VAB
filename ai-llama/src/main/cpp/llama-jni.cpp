@@ -186,6 +186,9 @@ Java_com_aragao_vab_llama_LlamaJni_nativeLoadModel(
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    // Memory-mapped + leitura sob demanda: evita picos de RAM anônima e protege outros apps abertos
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
 
     LOGI("Loading GGUF model from %s", model_path);
     llama_model *model = llama_model_load_from_file(model_path, mparams);
@@ -258,17 +261,18 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
 
     const int32_t n_predict = std::max(32, std::min(static_cast<int32_t>(maxTokens), 1024));
     const int32_t think_budget = is_thinking_model ? 260 : 0;
-    // Otimizado para os 4 núcleos Cortex-A78 do Exynos 1380 (Galaxy A54)
-    const int32_t threads = std::max(1, std::min(static_cast<int32_t>(nThreads), 4));
+    // Modo gentil em segundo plano (2-3 threads) para rodar 3B devagar sem engasgar a UI nem matar outros apps
+    const int32_t threads = std::max(1, std::min(static_cast<int32_t>(nThreads), 3));
 
     // Keep the whole current request and reserve space for both generation phases.
-    constexpr int32_t max_prompt_tokens = 4096;
+    constexpr int32_t max_prompt_tokens = 3072;
     if (n_prompt > max_prompt_tokens) {
         LOGE("Prompt exceeds inference budget: %d > %d tokens", n_prompt, max_prompt_tokens);
         return env->NewStringUTF("__VAB_ERROR__:PROMPT_TOO_LONG");
     }
 
-    const int32_t max_batch = std::min(256, n_prompt);
+    // Batch compacto + KV cache Q8_0 com Flash Attention reduzem pela metade o pico de RAM do modelo 3B
+    const int32_t max_batch = std::min(128, n_prompt);
     const int32_t required_ctx = n_prompt + think_budget + n_predict + 32;
     const int32_t padded_ctx = ((required_ctx + 255) / 256) * 256;
 
@@ -276,9 +280,13 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
     cparams.n_ctx = static_cast<uint32_t>(padded_ctx);
     cparams.abort_callback = [](void *) { return g_cancel_requested.load(std::memory_order_relaxed); };
     cparams.n_batch = static_cast<uint32_t>(max_batch);
-    cparams.n_ubatch = static_cast<uint32_t>(std::min(128, max_batch));
+    cparams.n_ubatch = static_cast<uint32_t>(std::min(64, max_batch));
     cparams.n_threads = threads;
     cparams.n_threads_batch = threads;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.type_k = GGML_TYPE_Q8_0;
+    cparams.type_v = GGML_TYPE_Q8_0;
+    cparams.no_perf = true;
 
     LOGI("Context init: n_prompt=%d (raw=%d) think_budget=%d n_predict=%d n_ctx=%u threads=%d is_thinking=%d",
          n_prompt, n_prompt, think_budget, n_predict, cparams.n_ctx, threads, is_thinking_model ? 1 : 0);
@@ -389,9 +397,22 @@ Java_com_aragao_vab_llama_LlamaJni_nativeGenerateConstrainedJson(
             }
         }
 
+        // Freio anti-repetição (mesmo padrão do Ollama) para evitar loops de tarefas repetidas em modelos 0.5B
+        llama_sampler_chain_add(
+            smpl,
+            llama_sampler_init_penalties(
+                llama_vocab_n_tokens(vocab),
+                64,
+                1.15f,
+                0.0f,
+                0.0f
+            )
+        );
+
         if (temperature <= 0.01f) {
             llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
         } else {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
             llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
             llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
             llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));

@@ -70,13 +70,19 @@ internal val classroomDateTime: DateTimeFormatter = DateTimeFormatter.ofPattern(
 private val syncDateTime = DateTimeFormatter.ofPattern("dd/MM 'às' HH:mm", classroomLocale)
 
 @Composable
-internal fun ClassroomScreen(vm: ClassroomViewModel, onBack: () -> Unit) {
+internal fun ClassroomScreen(
+    vm: ClassroomViewModel,
+    initialAssignmentKey: String? = null,
+    onBack: () -> Unit
+) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val feed = state.storage.feed
     val colors = VabTheme.colors
     val listState = rememberLazyListState()
-    var selection by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectionAccount by rememberSaveable { mutableStateOf<String?>(null) }
+    var selection by rememberSaveable(initialAssignmentKey) { mutableStateOf(initialAssignmentKey) }
+    var selectionAccount by rememberSaveable(initialAssignmentKey, feed?.account?.id) {
+        mutableStateOf(if (initialAssignmentKey != null) feed?.account?.id else null)
+    }
     var courseFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var showSubmitted by rememberSaveable { mutableStateOf(false) }
     var showDisconnect by remember { mutableStateOf(false) }
@@ -91,7 +97,7 @@ internal fun ClassroomScreen(vm: ClassroomViewModel, onBack: () -> Unit) {
         }
     }
 
-    val selected = feed?.takeIf { it.account.id == selectionAccount }
+    val selected = feed?.takeIf { it.account.id == selectionAccount || initialAssignmentKey != null }
         ?.assignments?.firstOrNull { it.key == selection }
     if (selected != null) {
         key(feed.account.id, selected.key) {
@@ -103,7 +109,13 @@ internal fun ClassroomScreen(vm: ClassroomViewModel, onBack: () -> Unit) {
                 now = now,
                 zone = zone,
                 vm = vm,
-                onBack = { selection = null }
+                onBack = {
+                    if (initialAssignmentKey != null && selection == initialAssignmentKey) {
+                        onBack()
+                    } else {
+                        selection = null
+                    }
+                }
             )
         }
         return

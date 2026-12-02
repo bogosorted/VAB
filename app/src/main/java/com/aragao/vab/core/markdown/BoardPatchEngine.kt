@@ -2,13 +2,16 @@ package com.aragao.vab.core.markdown
 
 import java.text.Normalizer
 import java.time.DayOfWeek
+import java.time.Duration
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
 import java.util.UUID
 
 data class PatchOutcome(
     val updatedBoard: MarkdownBoard,
-    val appliedDescriptions: List<String>
+    val appliedDescriptions: List<String>,
+    val appliedOperations: List<TicketOperation> = emptyList()
 )
 
 object BoardPatchEngine {
@@ -33,16 +36,18 @@ object BoardPatchEngine {
         } else {
             ""
         }
-        val spokenTime = if (hasRawInput) extractExplicitTimeFromText(activeUserInput) else null
-        val spokenDeadline = if (hasRawInput) extractExplicitDeadlineFromText(activeUserInput, today) else null
+        val spokenRelative = if (hasRawInput) extractRelativeScheduleFromText(activeUserInput, today, nowTime) else null
+        val spokenTime = if (hasRawInput) extractExplicitTimeFromText(activeUserInput) ?: spokenRelative?.second else null
+        val spokenDeadline = if (hasRawInput) extractExplicitDeadlineFromText(activeUserInput, today) ?: spokenRelative?.first else null
         val userMentionedAnyDate = if (hasRawInput) hasExplicitDateReference(activeUserInput) else true
         val spokenSectionMatch = if (hasRawInput) findMentionedSection(activeUserInput, configuredSections) else null
         val compoundClauses = if (hasRawInput) splitCompoundClauses(activeUserInput) else emptyList()
 
         val validSectionNames = configuredSections.map { it.name }.ifEmpty {
-            board.sections.map { it.name }.ifEmpty { listOf("Pendências") }
+            board.sections.map { it.name }.ifEmpty { listOf(BoardRepository.UNCLASSIFIED_SECTION_NAME) }
         }
-        val defaultSection = validSectionNames.first()
+        val defaultSection = validSectionNames.firstOrNull { stripAccents(it).equals("geral", ignoreCase = true) }
+            ?: BoardRepository.UNCLASSIFIED_SECTION_NAME
 
         // Mapa mutável preservando a ordem das seções existentes + configuradas
         val sectionOrder = linkedSetOf<String>()
@@ -81,6 +86,7 @@ object BoardPatchEngine {
         }
 
         val logs = mutableListOf<String>()
+        val appliedOps = mutableListOf<TicketOperation>()
 
         val indexedOperations = decision.operations.withIndex().toList()
         val filteredOperations = if (cancelledPrefix.isNotBlank() && decision.operations.size > 1) {
@@ -134,18 +140,24 @@ object BoardPatchEngine {
                     } else {
                         null
                     }
-                    val hasFaculdadeAndGeral = configuredSections.any { stripAccents(it.name).equals("faculdade", ignoreCase = true) } &&
+                    val isLegacyTwoSectionFaculdadeGeral = configuredSections.size == 2 &&
+                        configuredSections.any { stripAccents(it.name).equals("faculdade", ignoreCase = true) } &&
                         configuredSections.any { stripAccents(it.name).equals("geral", ignoreCase = true) }
+                    val modelChosenSec = op.section?.trim()?.takeIf { it.isNotEmpty() }?.let { requested ->
+                        sectionOrder.firstOrNull { it.equals(requested, ignoreCase = true) }
+                    }
                     val targetSec = when {
                         clauseSectionMatch != null -> clauseSectionMatch
-                        hasRawInput && hasFaculdadeAndGeral -> defaultSection
+                        isLegacyTwoSectionFaculdadeGeral && hasRawInput -> defaultSection
+                        modelChosenSec != null -> modelChosenSec
                         filteredOperations.size == 1 && spokenSectionMatch != null -> spokenSectionMatch
                         else -> resolveSectionName(op.section)
                     }
                     val opCleanDeadline = sanitizeDeadline(op.deadline)
                     val opCleanTime = sanitizeTime(op.time)
-                    val clauseTime = if (hasRawInput) extractExplicitTimeFromText(opClauseInput) else null
-                    val clauseDeadline = if (hasRawInput) extractExplicitDeadlineFromText(opClauseInput, today) else null
+                    val clauseRelative = if (hasRawInput) extractRelativeScheduleFromText(opClauseInput, today, nowTime) else null
+                    val clauseTime = if (hasRawInput) extractExplicitTimeFromText(opClauseInput) ?: clauseRelative?.second else null
+                    val clauseDeadline = if (hasRawInput) extractExplicitDeadlineFromText(opClauseInput, today) ?: clauseRelative?.first else null
                     val clauseMentionedDate = if (hasRawInput) hasExplicitDateReference(opClauseInput) else true
                     val time = when {
                         !hasRawInput -> opCleanTime
@@ -182,7 +194,9 @@ object BoardPatchEngine {
                         rawVal = op.reminder_hours,
                         deadline = deadline,
                         time = time,
-                        clauseInput = opClauseInput
+                        clauseInput = opClauseInput,
+                        today = today,
+                        nowTime = nowTime
                     )
                     val notesText = sanitizeAndAnchorNotes(
                         rawNotes = op.notes,
@@ -203,8 +217,21 @@ object BoardPatchEngine {
                         reminderHours = reminderMinutes,
                         notes = notesText
                     )
+                    sectionOrder.add(targetSec)
                     sectionTickets.getOrPut(targetSec) { mutableListOf() }.add(newTicket)
                     logs.add("Criado [${prio.name}] \"$cleanTitle\" em $targetSec ($newId)")
+                    appliedOps.add(
+                        TicketOperation(
+                            op = "create",
+                            section = targetSec,
+                            priority = prio.name,
+                            title = cleanTitle,
+                            deadline = deadline,
+                            time = time,
+                            reminder_hours = reminderMinutes,
+                            notes = notesText
+                        )
+                    )
                 }
 
                 "complete" -> {
@@ -213,6 +240,7 @@ object BoardPatchEngine {
                     val current = sectionTickets[loc.first]!![loc.second]
                     sectionTickets[loc.first]!![loc.second] = current.copy(completed = true, reminderHours = 0)
                     logs.add("Concluído \"${current.title}\" ($tid)")
+                    appliedOps.add(TicketOperation(op = "complete", target_id = tid))
                 }
 
                 "update" -> {
@@ -224,8 +252,9 @@ object BoardPatchEngine {
                             current.title, position, compoundClauses, activeUserInput
                         )
                     } else ""
-                    val updateDate = if (hasRawInput) extractExplicitDeadlineFromText(clause, today) else null
-                    val updateTime = if (hasRawInput) extractExplicitTimeFromText(clause) else null
+                    val updateRelative = if (hasRawInput) extractRelativeScheduleFromText(clause, today, nowTime) else null
+                    val updateDate = if (hasRawInput) extractExplicitDeadlineFromText(clause, today) ?: updateRelative?.first else null
+                    val updateTime = if (hasRawInput) extractExplicitTimeFromText(clause) ?: updateRelative?.second else null
                     val nextPrio = if (op.priority != null) Priority.fromString(op.priority) else current.priority
                     val nextDeadline = when {
                         !hasRawInput -> if (op.deadline != null) (sanitizeDeadline(op.deadline) ?: current.deadline) else current.deadline
@@ -266,27 +295,50 @@ object BoardPatchEngine {
                     }
                     if (newSec != loc.first) {
                         sectionTickets[loc.first]!!.removeAt(loc.second)
+                        sectionOrder.add(newSec)
                         sectionTickets.getOrPut(newSec) { mutableListOf() }.add(updatedTicket)
-                        logs.add("Movido/atualizado \"${updatedTicket.title}\" para $newSec [${updatedTicket.priority.name}] ($tid)")
+                        logs.add("Movido/atualizado \"${updatedTicket.title}\" para $newSec [${updatedTicket.priority.label}] ($tid)")
                     } else {
                         sectionTickets[loc.first]!![loc.second] = updatedTicket
-                        logs.add("Atualizado \"${updatedTicket.title}\" [${updatedTicket.priority.name}] ($tid)")
+                        logs.add("Atualizado \"${updatedTicket.title}\" [${updatedTicket.priority.label}] ($tid)")
                     }
+                    appliedOps.add(
+                        TicketOperation(
+                            op = "update",
+                            target_id = tid,
+                            section = newSec,
+                            priority = updatedTicket.priority.label,
+                            title = updatedTicket.title,
+                            deadline = updatedTicket.deadline,
+                            time = updatedTicket.time,
+                            reminder_hours = updatedTicket.reminderHours,
+                            notes = updatedTicket.notes
+                        )
+                    )
                 }
             }
         }
 
-        val rebuiltSections = sectionOrder.map { secName ->
-            BoardSection(
-                name = secName,
-                tickets = MarkdownParser.sortSectionTickets(sectionTickets[secName].orEmpty()),
-                freeformLines = sectionFreeform[secName].orEmpty()
-            )
+        val rebuiltSections = sectionOrder.mapNotNull { secName ->
+            val tickets = MarkdownParser.sortSectionTickets(sectionTickets[secName].orEmpty())
+            val freeform = sectionFreeform[secName].orEmpty()
+            if (secName.equals(BoardRepository.UNCLASSIFIED_SECTION_NAME, ignoreCase = true) &&
+                tickets.isEmpty() && freeform.isEmpty()
+            ) {
+                null
+            } else {
+                BoardSection(
+                    name = secName,
+                    tickets = tickets,
+                    freeformLines = freeform
+                )
+            }
         }
 
         return PatchOutcome(
             updatedBoard = board.copy(sections = rebuiltSections),
-            appliedDescriptions = logs
+            appliedDescriptions = logs,
+            appliedOperations = appliedOps
         )
     }
 
@@ -396,7 +448,9 @@ object BoardPatchEngine {
         rawVal: Int?,
         deadline: String?,
         time: String?,
-        clauseInput: String = ""
+        clauseInput: String = "",
+        today: LocalDate? = null,
+        nowTime: LocalTime? = null
     ): Int {
         if (deadline == null && time == null) return 0
         if (clauseInput.isNotBlank()) {
@@ -408,6 +462,15 @@ object BoardPatchEngine {
                 Regex("""\b((?:2|duas)\s*h(?:oras)?|120\s*min(?:utos?)?)\s+antes\b""").containsMatchIn(norm) -> return 120
                 Regex("""\b((?:1|um)\s*dia|24\s*h(?:oras)?)\s+antes\b""").containsMatchIn(norm) -> return 1440
                 Regex("""\b((?:30|trinta)\s*min(?:utos?)?|meia\s+hora)\s+antes\b""").containsMatchIn(norm) -> return 30
+            }
+            // Se o compromisso é para daqui a menos de 30 minutos (ex.: "em 10 minutos"), evita disparar "30m antes" na hora da criação e avisa no horário exato
+            if (today != null && nowTime != null && time != null) {
+                val parsedDate = deadline?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: today
+                val parsedTime = runCatching { LocalTime.parse(time) }.getOrNull()
+                if (parsedTime != null) {
+                    val minsUntil = Duration.between(LocalDateTime.of(today, nowTime), LocalDateTime.of(parsedDate, parsedTime)).toMinutes()
+                    if (minsUntil in 0..30) return 0
+                }
             }
             return 30
         }
@@ -638,7 +701,7 @@ object BoardPatchEngine {
         }
         for ((word, digit) in numberWords) {
             s = s.replace(
-                Regex("""(?iu)(?<!quarenta\s+e\s)\b$word\s+(?:e\s+(?:meia|quinze|trinta|quarenta\s+e\s+cinco)|horas?\b|da\s+(?:manh[aã]|tarde|noite))""")
+                Regex("""(?iu)(?<!quarenta\s{1,4}e\s)\b$word\s+(?:e\s+(?:meia|quinze|trinta|quarenta\s+e\s+cinco)|horas?\b|da\s+(?:manh[aã]|tarde|noite))""")
             ) { m ->
                 m.value.replaceFirst(Regex("""(?iu)^$word"""), digit)
             }
@@ -698,14 +761,122 @@ object BoardPatchEngine {
             .replace(Regex("""(?iu)\b([01]?\d|2[0-3])\s+e\s+(?:quarenta\s+e\s+cinco|45)\b""")) { m ->
                 String.format("%02d:45", m.groupValues[1].toInt())
             }
+            // Converte "8 horas da noite" / "8 da noite" / "3 da tarde" / "8 horas da manhã" para 24h HH:mm
+            .replace(Regex("""(?iu)\b([01]?\d|2[0-3])(?::([0-5]\d)|\s*(?:horas?|h))?\s+(?:da|de|[aà]|pela)\s+(manh[aã]|tarde|noite|madrugada)\b""")) { m ->
+                var h = m.groupValues[1].toInt()
+                val mm = m.groupValues[2].toIntOrNull() ?: 0
+                val period = stripAccents(m.groupValues[3])
+                if ((period == "tarde" || period == "noite") && h in 1..11) h += 12
+                if ((period == "manha" || period == "madrugada") && h == 12) h = 0
+                if (h in 0..23) String.format("%02d:%02d", h, mm) else m.value
+            }
+            // Autocorreção direta de horário sem vírgula ("às 15 horas às 15:00 não 16", "15h não 16", "às 15:00 não às 16:30")
+            .replace(
+                Regex("""(?iu)(?:(?:[aà]s|at[eé]\s+[aà]s|at[eé]|pras?)\s+\d{1,2}(?::[0-5]\d|\s*(?:horas?|h))?|\b\d{1,2}(?::[0-5]\d|\s*(?:horas?|h)))(?:\s+(?:[aà]s\s+)?\d{1,2}(?::[0-5]\d|\s*(?:horas?|h)))?\s*[,;]?\s*n[aã]o(?:\s*[,;]?\s*(?:n[aã]o|pera|espera))?\s*[,;]?\s*(?:(?:[aà]s|at[eé]\s+[aà]s|at[eé]|pras?)\s+)?([01]?\d|2[0-3])(?::([0-5]\d)|\s*(?:horas?|h))?(?=\s|$|[.,;!?])""")
+            ) { m ->
+                val h = m.groupValues[1].toInt()
+                val mm = m.groupValues[2].toIntOrNull() ?: 0
+                val prefix = if (Regex("""(?iu)^at[eé]\b""").containsMatchIn(m.value)) "até às " else "às "
+                prefix + String.format("%02d:%02d", h, mm)
+            }
+            // Autocorreção por repetição imediata de horário com "às ... às ..." (ex: "às 07:00 às 8 horas na realidade")
+            .replace(
+                Regex("""(?iu)\b(?:[aà]s|pras?)\s+\d{1,2}(?::[0-5]\d|\s*(?:horas?|h))\s*[,;]?\s*(?:[aà]s|pras?)\s+([01]?\d|2[0-3])(?::([0-5]\d)|\s*(?:horas?|h))?(?:\s+(?:na\s+realidade|na\s+verdade|na\s+real|quer\s+dizer))?(?=\s|$|[.,;!?])""")
+            ) { m ->
+                val h = m.groupValues[1].toInt()
+                val mm = m.groupValues[2].toIntOrNull() ?: 0
+                "às " + String.format("%02d:%02d", h, mm)
+            }
         return s
     }
 
     internal fun hasExplicitDateReference(userInput: String): Boolean {
         val norm = stripAccents(userInput)
         return Regex(
-            """\b(hoje|amanha|depois\s+de\s+amanha|segunda|terca|quarta|quinta|sexta|sabado|domingo|semana\s+que\s+vem|dia\s+\d{1,2}|20\d{2}-\d{2}-\d{2}|\d{1,2}/\d{1,2})\b"""
+            """\b(hoje|amanha|depois\s+de\s+amanha|segunda|terca|quarta|quinta|sexta|sabado|domingo|semana\s+que\s+vem|dia\s+\d{1,2}|20\d{2}-\d{2}-\d{2}|\d{1,2}/\d{1,2}|(?:em|daqui(?:\s+a)?)\s+(?:meia\s+hora|(?:um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|quinze|vinte|trinta|\d{1,3})\s*(?:min(?:utos?)?|h(?:oras?)?|dias?)))\b"""
         ).containsMatchIn(norm)
+    }
+
+    internal fun extractRelativeScheduleFromText(
+        userInput: String,
+        today: LocalDate,
+        nowTime: LocalTime
+    ): Pair<String, String?>? {
+        val withoutReminderOffset = userInput
+            .replace(Regex("""(?iu),?\s*me\s+avisa\s+(?:\d+|uma|um|duas|meia)\s*(?:min(?:utos?)?|h(?:oras?)?|dias?)\s+antes\b"""), " ")
+            .replace(Regex("""(?iu)\b(?:\d+|uma|um|duas|meia)\s*(?:min(?:utos?)?|h(?:oras?)?|dias?)\s+antes\b"""), " ")
+        var norm = stripAccents(withoutReminderOffset)
+        val wordToNum = listOf(
+            "quarenta e cinco" to "45",
+            "trinta" to "30",
+            "vinte e cinco" to "25",
+            "vinte" to "20",
+            "quinze" to "15",
+            "doze" to "12",
+            "onze" to "11",
+            "dez" to "10",
+            "nove" to "9",
+            "oito" to "8",
+            "sete" to "7",
+            "seis" to "6",
+            "cinco" to "5",
+            "quatro" to "4",
+            "tres" to "3",
+            "duas" to "2",
+            "dois" to "2",
+            "uma" to "1",
+            "um" to "1"
+        )
+        for ((word, digit) in wordToNum) {
+            norm = norm.replace(
+                Regex("""\b(em|daqui(?:\s+a)?)\s+$word(?=\s+(?:min(?:utos?)?|h(?:oras?)?|dias?)\b)""")
+            ) { m -> "${m.groupValues[1]} $digit" }
+        }
+
+        val nowDt = LocalDateTime.of(today, nowTime)
+
+        if (Regex("""\b(?:em|daqui(?:\s+a)?)\s+meia\s+hora\b""").containsMatchIn(norm)) {
+            val target = nowDt.plusMinutes(30)
+            return target.toLocalDate().toString() to String.format("%02d:%02d", target.hour, target.minute)
+        }
+
+        val hoursMatch = Regex(
+            """\b(?:em|daqui(?:\s+a)?)\s+(\d{1,3})\s*(?:horas?|h)\b(?:\s*e\s*(meia|\d{1,2})\s*(?:min(?:utos?)?)?)?"""
+        ).findAll(norm).lastOrNull()
+        if (hoursMatch != null) {
+            val h = hoursMatch.groupValues[1].toLongOrNull() ?: return null
+            val extraRaw = hoursMatch.groupValues[2]
+            val extraMin = when {
+                extraRaw == "meia" -> 30L
+                extraRaw.isNotEmpty() -> extraRaw.toLongOrNull() ?: 0L
+                else -> 0L
+            }
+            if (h in 1..72) {
+                val target = nowDt.plusHours(h).plusMinutes(extraMin)
+                return target.toLocalDate().toString() to String.format("%02d:%02d", target.hour, target.minute)
+            }
+        }
+
+        val minutesMatch = Regex("""\b(?:em|daqui(?:\s+a)?)\s+(\d{1,3})\s*(?:min(?:utos?)?|m)\b""")
+            .findAll(norm).lastOrNull()
+        if (minutesMatch != null) {
+            val mins = minutesMatch.groupValues[1].toLongOrNull() ?: return null
+            if (mins in 1..720) {
+                val target = nowDt.plusMinutes(mins)
+                return target.toLocalDate().toString() to String.format("%02d:%02d", target.hour, target.minute)
+            }
+        }
+
+        val daysMatch = Regex("""\b(?:em|daqui(?:\s+a)?)\s+(\d{1,3})\s*dias?\b""")
+            .findAll(norm).lastOrNull()
+        if (daysMatch != null) {
+            val days = daysMatch.groupValues[1].toLongOrNull() ?: return null
+            if (days in 1..365) {
+                return today.plusDays(days).toString() to null
+            }
+        }
+
+        return null
     }
 
     internal fun extractExplicitDeadlineFromText(userInput: String, today: LocalDate): String? {
@@ -751,7 +922,13 @@ object BoardPatchEngine {
 
         val hhmm = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)(?:\s+da\s+(manha|tarde|noite|madrugada))?\b""")
             .findAll(norm).lastOrNull()
-        if (hhmm != null) {
+        val spoken = Regex(
+            """\b(?:(?:at[eé]\s+(?:as\s+)?|as|de|das|pras)\s+(\d{1,2})(?:\s*e\s*(\d{1,2}))?(?:\s*h(?:oras?)?)?(?:\s+(?:da|de|a|pela)\s+(manha|tarde|noite))?|(\d{1,2})\s*(?:h(?:oras?)?(?:\s*e\s*(\d{1,2}))?|\s+(?:da|de|a|pela)\s+(manha|tarde|noite)))\b"""
+        ).findAll(norm).lastOrNull()
+
+        // Se ambos existirem (ex: "07:00 ... às 8 horas"), respeita o horário falado por último na frase
+        val useSpoken = spoken != null && (hhmm == null || spoken.range.last > hhmm.range.last)
+        if (!useSpoken && hhmm != null) {
             var h = hhmm.groupValues[1].toInt()
             val m = hhmm.groupValues[2].toInt()
             val period = hhmm.groupValues[3]
@@ -764,13 +941,10 @@ object BoardPatchEngine {
             return String.format("%02d:%02d", h.coerceIn(0, 23), m.coerceIn(0, 59))
         }
 
-        val spoken = Regex(
-            """\b(?:(?:at[eé]\s+(?:as\s+)?|as|de|das|pras)\s+(\d{1,2})(?:\s*e\s*(\d{1,2}))?(?:\s*h(?:oras?)?)?(?:\s+(?:da|de|a|pela)\s+(manha|tarde|noite))?|(\d{1,2})\s*(?:h(?:oras?)?(?:\s*e\s*(\d{1,2}))?|\s+(?:da|de|a|pela)\s+(manha|tarde|noite)))\b"""
-        ).findAll(norm).lastOrNull() ?: return null
-
-        val hRaw = spoken.groupValues[1].ifEmpty { spoken.groupValues[4] }.toIntOrNull() ?: return null
-        val mRaw = spoken.groupValues[2].ifEmpty { spoken.groupValues[5] }.toIntOrNull() ?: 0
-        val period = spoken.groupValues[3].ifEmpty { spoken.groupValues[6] }
+        val match = spoken ?: return null
+        val hRaw = match.groupValues[1].ifEmpty { match.groupValues[4] }.toIntOrNull() ?: return null
+        val mRaw = match.groupValues[2].ifEmpty { match.groupValues[5] }.toIntOrNull() ?: 0
+        val period = match.groupValues[3].ifEmpty { match.groupValues[6] }
         var h = hRaw
         if ((period == "tarde" || period == "noite") && h in 1..11) h += 12
         if (period == "manha" && h == 12) h = 0
@@ -790,62 +964,83 @@ object BoardPatchEngine {
         """(?iu)\b(depois\s+de\s+amanh[aã]|amanh[aã]|hoje|segunda(?:-feira)?|ter[cç]a(?:-feira)?|quarta(?:-feira)?|quinta(?:-feira)?|sexta(?:-feira)?|s[aá]bado|domingo|20\d{2}-\d{2}-\d{2})\b"""
     )
 
+    private val trailingMetaCommandRegex = Regex(
+        """(?iu)(?:[\s,.;!?]+(?:t[aá]\s+certo|t[aá]\s+bom|beleza|valeu|ok|viu|por\s+favor|anot[ae]\s+(?:isso(?:\s+a[ií])?|a[ií])(?:\s+ao\s+inv[eé]s(?:\s+disso)?)?|ao\s+inv[eé]s(?:\s+disso)?))+$"""
+    )
+
+    internal fun isMetaCommandOnlyTitle(title: String): Boolean {
+        val cleaned = title.trim(' ', ',', '.', ';', ':', '!', '?')
+        if (cleaned.isBlank()) return true
+        return Regex(
+            """(?iu)^(?:t[aá]\s+certo|t[aá]\s+bom|beleza|valeu|ok|viu|por\s+favor|anot[ae](?:\s+(?:isso|a[ií]|este|esse))?|fa(?:z|zer)\s+isso|ao\s+inv[eé]s(?:\s+disso)?|esquece(?:\s+isso)?|cancela(?:\s+isso)?)(?:[\s,.;!?]+(?:t[aá]\s+certo|t[aá]\s+bom|beleza|valeu|ok|viu|por\s+favor|anot[ae](?:\s+(?:isso|a[ií]|este|esse))?|fa(?:z|zer)\s+isso|ao\s+inv[eé]s(?:\s+disso)?|a[ií]|isso))*$"""
+        ).matches(cleaned)
+    }
+
     internal fun stripCancelledSelfCorrection(userInput: String): String {
         val trimmed = userInput.trim()
-        if (!selfCorrectionCueRegex.containsMatchIn(trimmed)) return trimmed
-        val sentences = mutableListOf<String>()
-        for (sentence in normalizeColloquialPtTranscript(trimmed).split(sentenceBreak)) {
-            val cue = selfCorrectionCueRegex.find(sentence)
-            if (sentences.isNotEmpty() && cue?.range?.first == 0 && sentence.substring(cue.range.last + 1).isNotBlank()) {
-                sentences[sentences.lastIndex] = sentences.last().trimEnd('.', '!', '?', ';') + " " + sentence
-            } else {
-                sentences += sentence
-            }
-        }
-        return sentences.mapIndexed { index, clause ->
-            val pieces = clause.split(selfCorrectionCueRegex)
-            val corrected = pieces.drop(1).fold(pieces.first().trim(' ', ',', ';', ':')) { previous, correction ->
-                val next = correction.trim(' ', ',', '.', ';', ':')
-                val nextTitle = stripTimeAndDateTokensForTitle(next)
-                val nextTime = extractExplicitTimeFromText(next)
-                val referenceOnly = nextTime != null && correctionRefersToPreviousTask.matches(nextTitle)
-                when {
-                    next.isBlank() -> previous
-                    nextTitle.length >= 4 && !referenceOnly -> next
-                    else -> {
-                        val oldTitle = stripTimeAndDateTokensForTitle(previous)
-                        val oldTime = if (nextTime == null) extractExplicitTimeFromText(previous) else null
-                        val oldDate = statedCorrectionDate.find(previous)?.value?.takeUnless { hasExplicitDateReference(next) }
-                        val schedule = if (referenceOnly) {
-                            val afterReference = next.replace(
-                                Regex("""(?iu)^.*?\b(?:isso(?:\s+mesmo)?|a\s+mesma\s+coisa)\b"""), ""
-                            ).trim()
-                            val statedDate = statedCorrectionDate.find(next)?.value
-                                ?.takeUnless { hasExplicitDateReference(afterReference) }
-                            val statedTime = nextTime?.takeUnless { extractExplicitTimeFromText(afterReference) != null }
-                            listOfNotNull(statedDate, statedTime?.let { "às $it" }, afterReference).joinToString(" ")
-                        } else next
-                        listOfNotNull(oldDate, oldTitle, oldTime?.let { "às $it" }, schedule).joinToString(" ")
-                    }
+        val base = if (!selfCorrectionCueRegex.containsMatchIn(trimmed)) {
+            normalizeColloquialPtTranscript(trimmed)
+        } else {
+            val sentences = mutableListOf<String>()
+            for (sentence in normalizeColloquialPtTranscript(trimmed).split(sentenceBreak)) {
+                val cue = selfCorrectionCueRegex.find(sentence)
+                if (sentences.isNotEmpty() && cue?.range?.first == 0 && sentence.substring(cue.range.last + 1).isNotBlank()) {
+                    sentences[sentences.lastIndex] = sentences.last().trimEnd('.', '!', '?', ';') + " " + sentence
+                } else {
+                    sentences += sentence
                 }
             }
-            val ending = clause.lastOrNull()?.takeIf { it in ".!?;" && index < sentences.lastIndex }
-            if (ending != null && !corrected.endsWith(ending)) corrected + ending else corrected
-        }.joinToString(" ").trim()
+            sentences.mapIndexed { index, clause ->
+                val pieces = clause.split(selfCorrectionCueRegex)
+                val corrected = pieces.drop(1).fold(pieces.first().trim(' ', ',', ';', ':')) { previous, correction ->
+                    val next = correction.trim(' ', ',', '.', ';', ':')
+                    val nextTitle = stripTimeAndDateTokensForTitle(next)
+                    val nextTime = extractExplicitTimeFromText(next)
+                    val referenceOnly = nextTime != null && correctionRefersToPreviousTask.matches(nextTitle)
+                    when {
+                        next.isBlank() -> previous
+                        nextTitle.length >= 4 && !referenceOnly -> {
+                            val oldTitle = stripTimeAndDateTokensForTitle(previous)
+                            val oldDate = statedCorrectionDate.find(previous)?.value?.takeUnless { hasExplicitDateReference(next) }
+                            if (oldDate != null && oldTitle.length < 4) "$oldDate $next" else next
+                        }
+                        else -> {
+                            val oldTitle = stripTimeAndDateTokensForTitle(previous)
+                            val oldTime = if (nextTime == null) extractExplicitTimeFromText(previous) else null
+                            val oldDate = statedCorrectionDate.find(previous)?.value?.takeUnless { hasExplicitDateReference(next) }
+                            val schedule = if (referenceOnly) {
+                                val afterReference = next.replace(
+                                    Regex("""(?iu)^.*?\b(?:isso(?:\s+mesmo)?|a\s+mesma\s+coisa)\b"""), ""
+                                ).trim()
+                                val statedDate = statedCorrectionDate.find(next)?.value
+                                    ?.takeUnless { hasExplicitDateReference(afterReference) }
+                                val statedTime = nextTime?.takeUnless { extractExplicitTimeFromText(afterReference) != null }
+                                listOfNotNull(statedDate, statedTime?.let { "às $it" }, afterReference).joinToString(" ")
+                            } else next
+                            listOfNotNull(oldDate, oldTitle, oldTime?.let { "às $it" }, schedule).joinToString(" ")
+                        }
+                    }
+                }
+                val ending = clause.lastOrNull()?.takeIf { it in ".!?;" && index < sentences.lastIndex }
+                if (ending != null && !corrected.endsWith(ending)) corrected + ending else corrected
+            }.joinToString(" ").trim()
+        }
+        return base.replace(trailingMetaCommandRegex, "").trim()
     }
 
     private fun stripTimeAndDateTokensForTitle(clause: String): String {
         val normalized = normalizeColloquialPtTranscript(clause)
         var s = normalized.trim()
-            .replace(Regex("""^(?iu)(?:classroom\s*:\s*|(?:al[oô]|oi|opa|teste|testando|gravando|ei\s+buddy)\b[\s,.:;-]+)"""), "")
+            .replace(Regex("""^(?iu)(?:classroom\s*:\s*|(?:al[oô]|oi|opa|falou|teste|testando|gravando|ei\s+buddy)\b[\s,.:;-]+)"""), "")
             .replace(Regex("""(?iu),?\s*me\s+avisa\s+(?:\d+|uma|um|duas|meia)\s*(?:min(?:utos?)?|h(?:oras?)?|dias?)\s+antes"""), " ")
             .replace(Regex("""(?iu),?\s*sem\s+(?:aviso|notifica[cç][aã]o)"""), " ")
+            .replace(Regex("""(?iu)(?:^|\s)(?:em|daqui(?:\s+a)?)\s+(?:meia\s+hora|(?:um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|quinze|vinte(?:\s+e\s+cinco)?|trinta|quarenta\s+e\s+cinco|\d{1,3})\s*(?:min(?:utos?)?|h(?:oras?)?(?:\s*e\s*(?:meia|\d{1,2})\s*(?:min(?:utos?)?)?)?|dias?|m))(?=\s|$|[.,;:])"""), " ")
             .replace(Regex("""(?iu)(?:^|\s)(?:no\s+|na\s+)?(?:depois\s+de\s+amanh[aã]|amanh[aã]|hoje|segunda(?:-feira)?|ter[cç]a(?:-feira)?|quarta(?:-feira)?|quinta(?:-feira)?|sexta(?:-feira)?|s[aá]bado|domingo)(?=\s|$|[.,;:])"""), " ")
             .replace(Regex("""(?iu)(?:^|\s)(?:(?:at[eé]\s+(?:[aà]s\s+)?|[aà]s\s+|das\s+|pras\s+)\d{1,2}(?::\d{2})?\s*(?:h(?:oras?)?)?|(?:de\s+)?\d{1,2}(?::\d{2}|\s*h(?:oras?)?|\s+(?:da|de|[aà]|pela)\s+(?:manh[aã]|tarde|noite|madrugada)))(?:\s+(?:da|de|[aà]|pela)\s+(?:manh[aã]|tarde|noite|madrugada))?(?=\s|$|[.,;:])"""), " ")
             .replace(Regex("""(?iu)(?<!caf[eé])(?:^|\s)(?:da|de|[aà]|pela)\s+(?:manh[aã]|tarde|noite|madrugada)(?=\s|$|[.,;:])"""), " ")
 
         val prefixFillerRegex = Regex(
-            """^(?iu)\s*(?:ent[aã]o|a[ií]|tipo|olha|bom|eh|é|pois\s+[eé]|me\s+lembra\s+(?:de|para|pra)?|lembrar\s+(?:de|para|pra)?|que\s+eu\s+me\s+avise|me\s+avisa\s+(?:de|para|pra)?|anote\s+a[ií]\s*(?:que)?|anota\s+a[ií]\s*(?:que)?|eu\s+quero\s+anotar\s*(?:que)?|quero\s+anotar\s*(?:que)?|anotar\s*(?:que)?|[eé]\s+para\s+eu|[eé]\s+pra\s+eu|para\s+eu|pra\s+eu|eu\s+quero\s+que|eu\s+quero|quero\s+que|quero|eu\s+vou|vou|eu\s+preciso(?:\s+de)?|preciso(?:\s+de)?|eu\s+tenho\s+que|tenho\s+que|que\s+eu|para|pra|de|da|do)\s+"""
+            """^(?iu)\s*(?:ent[aã]o|a[ií]|tipo|olha|bom|eh|é|pois\s+[eé]|me\s+lembra\s+(?:de|para|pra)?|lembrar\s+(?:de|para|pra)?|que\s+eu\s+me\s+avise|me\s+avisa\s+(?:de|para|pra)?|anote\s+a[ií]\s*(?:que)?|anota\s+a[ií]\s*(?:que)?|eu\s+quero\s+anotar\s*(?:que)?|quero\s+anotar\s*(?:que)?|anotar\s*(?:que)?|[eé]\s+para\s+eu|[eé]\s+pra\s+eu|para\s+eu|pra\s+eu|eu\s+quero\s+que|eu\s+quero|quero\s+que|quero|eu\s+vou|vou|eu\s+iria|iria|eu\s+ia|ia|eu\s+preciso(?:\s+de)?|preciso(?:\s+de)?|eu\s+tenho\s+que|tenho\s+que|que\s+eu|para|pra|de|da|do)\s+"""
         )
         var prev: String
         do {
@@ -957,20 +1152,57 @@ object BoardPatchEngine {
         configuredSections.firstOrNull { sec ->
             val normSec = stripAccents(sec.name.trim())
             normSec.length >= 3 && !normSec.equals("geral", ignoreCase = true) &&
-                Regex("""\b${Regex.escape(normSec)}\b""").containsMatchIn(normInput)
+                Regex("""\b${Regex.escape(normSec)}s?\b""").containsMatchIn(normInput)
         }?.name?.let { return it }
 
+        val estudoSec = configuredSections.firstOrNull {
+            val n = stripAccents(it.name.trim()).lowercase()
+            n == "estudo" || n == "estudos"
+        }?.name
         val faculdadeSec = configuredSections.firstOrNull {
             stripAccents(it.name.trim()).equals("faculdade", ignoreCase = true)
         }?.name
+        val trabalhoSec = configuredSections.firstOrNull {
+            stripAccents(it.name.trim()).equals("trabalho", ignoreCase = true)
+        }?.name
+        val exercicioSec = configuredSections.firstOrNull {
+            val n = stripAccents(it.name.trim()).lowercase()
+            n == "exercicio" || n == "exercicios" || n == "treino"
+        }?.name
+
         val normFull = stripAccents(fullActiveInput)
         val positiveCollegeProfile = Regex("""\b(entrei|acabei\s+de\s+entrar|estou|estudo|curso|cursando)\s+(?:na|no|em)\s+(?:uma\s+)?(?:faculdade|universidade)""").containsMatchIn(normFull)
+
+        // 1) Faculdade explícita (sempre tem prioridade quando menciona termos acadêmicos específicos)
         if (faculdadeSec != null &&
-            (Regex("""\b(classroom|provas?\s+de|trabalhos?\s+de|calculo|algebra|fisica|quimica|estrutura\s+de\s+dados|banco\s+de\s+dados|quiz\s+de|listas?\s+de|tcc|orientador|coordenador|laboratorio\s+de|seminario\s+de|secretaria\s+da\s+faculdade|biblioteca\s+da\s+faculdade|universidade|portal\s+da\s+faculdade|professor\s+da\s+faculdade)\b""").containsMatchIn(normInput) ||
-                (positiveCollegeProfile && Regex("""\b(jaleco|aula|disciplina|professor|prova|seminario)\b""").containsMatchIn(normInput)))
+            (Regex("""\b(classroom|tcc|orientador|coordenador|seminario\s+de|secretaria\s+da\s+faculdade|biblioteca\s+da\s+faculdade|universidade|portal\s+da\s+faculdade|professor\s+da\s+faculdade|trabalho\s+da\s+faculdade|prova\s+da\s+faculdade)\b""").containsMatchIn(normInput) ||
+                (estudoSec == null && Regex("""\b(provas?\s+de|trabalhos?\s+de|calculo|algebra|fisica|quimica|estrutura\s+de\s+dados|banco\s+de\s+dados|quiz\s+de|listas?\s+de|laboratorio\s+de)\b""").containsMatchIn(normInput)) ||
+                (estudoSec == null && positiveCollegeProfile && Regex("""\b(jaleco|aula|disciplina|professor|prova|seminario)\b""").containsMatchIn(normInput)))
         ) {
             return faculdadeSec
         }
+
+        // 2) Estudo / Estudos (certificados, cursos, estudar, revisar, provas/matérias quando Estudo está configurado)
+        if (estudoSec != null &&
+            Regex("""\b(estudar|estudando|estude|certificad[oa]s?|certificac(?:ao|oes)|cursos?|bootcamp|revisar|revisao|simulados?|apostilas?|aprender|praticar|provas?\s+de|estudar\s+pra|estudar\s+para|logica|algoritmos?|programacao|ingles|idiomas?|leitura|flashcards?|resumo\s+de)\b""").containsMatchIn(normInput)
+        ) {
+            return estudoSec
+        }
+
+        // 3) Trabalho
+        if (trabalhoSec != null &&
+            Regex("""\b(trabalhar|reuniao|reunioes|clientes?|chefe|gestor|empresa|escritorio|expediente|sprint|deploy|relatorios?|planilhas?|demandas?|pull\s+request|entrevista\s+de\s+emprego|curriculo|freela|freelance)\b""").containsMatchIn(normInput)
+        ) {
+            return trabalhoSec
+        }
+
+        // 4) Exercício
+        if (exercicioSec != null &&
+            Regex("""\b(academia|treinos?|treinar|musculacao|correr|corrida|caminhada|natacao|futebol|basquete|tenis|esportes?|pedalar|alongamento|cardio|crossfit|pilates|yoga|esteira)\b""").containsMatchIn(normInput)
+        ) {
+            return exercicioSec
+        }
+
         return null
     }
 
@@ -983,6 +1215,15 @@ object BoardPatchEngine {
         val whisperTitle = cleanSpokenTitle(rawUserInput)
         val cleanedSlmTitle = cleanSpokenTitle(slmTitle).ifBlank { slmTitle.trim() }
         if (whisperTitle.length < 3) return cleanedSlmTitle
+        val bareActionVerbs = setOf(
+            "comer", "fazer", "comprar", "ir", "estudar", "pagar", "ver", "ler",
+            "levar", "pegar", "mandar", "enviar", "marcar", "entregar", "revisar", "ligar"
+        )
+        val slmTokenCount = stripAccents(cleanedSlmTitle).split(Regex("""[^a-z0-9]+""")).count { it.isNotEmpty() }
+        val whisperTokenCount = stripAccents(whisperTitle).split(Regex("""[^a-z0-9]+""")).count { it.isNotEmpty() }
+        if (slmTokenCount == 1 && stripAccents(cleanedSlmTitle) in bareActionVerbs && whisperTokenCount >= 2) {
+            return whisperTitle
+        }
         val stopWords = setOf("para", "com", "sobre", "fazer", "falar", "lembrar", "quero", "hoje", "amanha")
         val slmWords = stripAccents(cleanedSlmTitle)
             .split(Regex("""[^a-z0-9]+"""))
@@ -1083,34 +1324,14 @@ object BoardPatchEngine {
         if (candidate.isNotBlank() && !leakedPromptClock && !leakedTopic && hasTopicOverlap &&
             hasBuddyPersonality && keptRequirements
         ) {
-            val hasKaomoji = Regex("""\([^()]*[^\p{L}\p{N}\s.,:;!?-][^()]*\)""").containsMatchIn(candidate)
+            val hasKaomoji = com.aragao.vab.core.ai.BuddyNotePrompt.containsKaomoji(candidate)
             return if (hasKaomoji) candidate else "$candidate ( •̀_•́ )"
         }
         if (instructions.isNotEmpty()) return instructions.joinToString(". ", postfix = ". ( •̀_•́ )")
 
-        val topicLower = cleanTitle.replaceFirstChar { it.lowercase() }
-        return when {
-            Regex("""\b(remedios?|medicamentos?|comprimidos?|vitaminas?|capsulas?)\b""").containsMatchIn(normInput) ->
-                "Deixa uma água por perto pra tomar no horário certinho sem esquecer! ( •̀_•́ )"
-            Regex("""\b(exames?|medic\w*|dentistas?|consultas?|hospital|clinic\w*|sangue|doutor\w*)\b""").containsMatchIn(normInput) ->
-                "Fico pensando qual exame você vai fazer... dorme cedo e vai tranquilo viu? (¬‿¬ )"
-            Regex("""\b(cachorros?|gatos?|veterinari\w*|pets?|racao)\b""").containsMatchIn(normInput) ->
-                "Cuida bem do bichinho pra ele ficar 100% e sem reclamar! (¬‿¬ )"
-            Regex("""\b(kindle|livros?|ler|leitura|ingles|espanhol|idiomas?|capitulos?|paginas?)\b""").containsMatchIn(normInput) ->
-                "Boa sessão de leitura! Separa um cantinho calmo pra render bastante ( •̀_•́ )"
-            Regex("""\b(provas?|estuda\w*|faculdade|trabalhos?|redes|calculo|listas?|quiz|aulas?|codigos?|projetos?|estrutura|banco)\b""").containsMatchIn(normInput) ->
-                "Não deixa acumular dessa vez hein?! Separa uma água e bora focar nisso (ง'̀-'́)ง"
-            Regex("""\b(reuniao|call|clientes?|entrevistas?|apresentacao|meeting|daily|time)\b""").containsMatchIn(normInput) ->
-                "Dá uma checada nos pontos principais antes da hora pra entrar tranquilo ( •̀_•́ )"
-            Regex("""\b(comprar|mercados?|supermercados?|farmacias?|feira|pao|leite)\b""").containsMatchIn(normInput) ->
-                "Anota o essencial antes de sair pra não voltar esquecendo metade (¬‿¬ )"
-            Regex("""\b(pagar|boletos?|contas?|banco|pix|faturas?|internet)\b""").containsMatchIn(normInput) ->
-                "Resolve isso cedinho pra ficar com a mente leve o resto do dia ( •̀_•́ )"
-            Regex("""\b(volei|bola|academia|treinos?|treinar|futebol|correr|corrida|natacao|esportes?)\b""").containsMatchIn(normInput) ->
-                "Bora mexer o corpo — depois você agradece por não ter furado hoje (ง'̀-'́)ง"
-            else ->
-                "Deixei '$topicLower' no esquema por aqui — fica de olho pra fazer sem correria viu? ( •̀_•́ )"
-        }
+        // Deixa a descrição vazia por padrão quando o usuário não ditou detalhes extras:
+        // o job próprio de personalidade do Buddy preenche no tempo livre.
+        return ""
     }
 
     internal fun cleanSpokenTitle(userInput: String): String {
@@ -1145,7 +1366,7 @@ object BoardPatchEngine {
             .filter { it.length >= 4 }
 
         val timeThenAndRegex = Regex(
-            """(?iu)^(.{10,}?(?:\b\d{1,2}:\d{2}|\b\d{1,2}\s*h(?:oras?)?)(?:\s+(?:da|de|[aà])\s+(?:manh[aã]|tarde|noite))?)\s+e\s+(.{6,})$"""
+            """(?iu)^(.{10,}?(?:\b\d{1,2}:\d{2}|\b\d{1,2}\s*h(?:oras?)?)(?:\s+(?:da|de|[aà])\s+(?:manh[aã]|tarde|noite))?)\s+e\s+(?!(?:para|pr[ao]s?|n[ao]s?|ao|aos|com)\b)(.{6,})$"""
         )
         val expanded = mutableListOf<String>()
         for (part in initialParts) {
@@ -1191,10 +1412,23 @@ object BoardPatchEngine {
     )
 
     private val dismissedCapture = Regex(
-        """(?iu)\b(nada\s+n[aã]o|esbarrei(?:\s+no\s+bot[aã]o)?|apertei\s+sem\s+querer|esqueci\s+o\s+que\s+(?:eu\s+)?ia\s+falar|n[aã]o\s+precisa\s+anotar|ignora\s+isso|s[oó]\s+testando|teste\s+de\s+(?:som|microfone|[aá]udio|voz)|testando\s+(?:o\s+)?(?:microfone|[aá]udio|som|1|um)|gravando\s+teste|tudo\s+bem\s+buddy|oi\s+buddy\s+tudo\s+bem|bom\s+dia\s+buddy|boa\s+tarde\s+buddy|boa\s+noite\s+buddy)\b"""
+        """(?iu)\b(nada\s+n[aã]o|esbarrei(?:\s+no\s+bot[aã]o)?|apertei\s+sem\s+querer|esqueci\s+o\s+que\s+(?:eu\s+)?ia\s+falar|n[aã]o\s+precisa\s+anotar|n[aã]o\s+anot[ae]\s+nada|cancela\s+tudo|esquece\s+tudo|apaga\s+tudo|ignora\s+isso|s[oó]\s+testando|teste\s+de\s+(?:som|microfone|[aá]udio|voz)|testando\s+(?:o\s+)?(?:microfone|[aá]udio|som|1|um)|gravando\s+teste|tudo\s+bem\s+buddy|oi\s+buddy\s+tudo\s+bem|bom\s+dia\s+buddy|boa\s+tarde\s+buddy|boa\s+noite\s+buddy)\b"""
     )
 
-    internal fun isDismissedCapture(input: String): Boolean = dismissedCapture.containsMatchIn(input)
+    private val pureGeneralQuestion = Regex(
+        """(?iu)^(?:(?:ei|oi|ol[aá]|opa)\s+(?:buddy\s+)?)?(?:(?:voc[eê]\s+)?sabe\s+)?(?:que\s+horas\s+s[aã]o|qual\s+[eé]\s+(?:a|o)\s+|quem\s+(?:[eé]|foi|descobriu)|como\s+(?:faz(?:er)?|funciona|se\s+faz)|o\s+que\s+[eé]\s+|quanto\s+(?:[eé]|custa|d[aá])|onde\s+fica)\b"""
+    )
+
+    internal fun isPureGeneralQuestion(input: String): Boolean {
+        val trimmed = input.trim()
+        if (!pureGeneralQuestion.containsMatchIn(trimmed)) return false
+        val hasTaskIntent = Regex("""(?iu)\b(me\s+lembr[ae]|lembrar\s+de|anot[ae]|preciso|tenho\s+que|marcar|agendar|pesquisar)\b""")
+            .containsMatchIn(trimmed)
+        return !hasTaskIntent
+    }
+
+    internal fun isDismissedCapture(input: String): Boolean =
+        dismissedCapture.containsMatchIn(input) || isPureGeneralQuestion(input)
 
     /**
      * Garante que:
@@ -1297,19 +1531,21 @@ object BoardPatchEngine {
         clauses: List<String>,
         configuredSections: List<SectionRuleConfig>,
         today: LocalDate,
-        memoryUpdate: String? = null
+        memoryUpdate: String? = null,
+        nowTime: LocalTime = LocalTime.now()
     ): DecisionPayload {
         val defaultSection = configuredSections.firstOrNull()?.name ?: "Geral"
         val ops = mutableListOf<TicketOperation>()
         val reasoningParts = mutableListOf<String>()
 
         clauses.forEachIndexed { idx, clause ->
-            val deadline = extractExplicitDeadlineFromText(clause, today)
-            val time = extractExplicitTimeFromText(clause)
+            val rel = extractRelativeScheduleFromText(clause, today, nowTime)
+            val deadline = extractExplicitDeadlineFromText(clause, today) ?: rel?.first
+            val time = extractExplicitTimeFromText(clause) ?: rel?.second
             val title = cleanSpokenTitle(clause)
             val section = findMentionedSection(clause, configuredSections) ?: defaultSection
             val hasSchedule = deadline != null || time != null
-            val notifyMin = if (hasSchedule) 30 else 0
+            val notifyMin = sanitizeNotifyBeforeMinutes(null, deadline, time, clause, today, nowTime)
             val priority = if (deadline == today.toString()) "P1" else if (hasSchedule) "P2" else "P3"
 
             ops.add(

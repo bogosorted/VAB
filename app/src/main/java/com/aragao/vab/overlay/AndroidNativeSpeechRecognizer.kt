@@ -10,6 +10,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import com.aragao.vab.core.ai.SpeechTranscriptAccumulator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +29,18 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
         private const val SILENCE_AFTER_SPEECH_MS = 5500L
         private const val INITIAL_SILENCE_TIMEOUT_MS = 9500L
         private const val WATCHDOG_INTERVAL_MS = 350L
+        private const val READY_TIMEOUT_MS = 2800L
+
+        fun describeError(code: Int): String = when (code) {
+            SpeechRecognizer.ERROR_AUDIO -> "Microfone indisponível"
+            SpeechRecognizer.ERROR_CLIENT -> "Erro no cliente de voz"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Sem permissão de microfone"
+            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Sem conexão para voz"
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Nenhuma fala captada"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Reconhecedor ocupado"
+            SpeechRecognizer.ERROR_SERVER -> "Serviço de voz indisponível"
+            else -> "Falha na voz ($code)"
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -35,8 +48,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
     private var onResultCallback: ((String) -> Unit)? = null
     private var onFallbackCallback: ((String) -> Unit)? = null
 
-    private val accumulatedChunks = mutableListOf<String>()
-    private var latestPartial: String = ""
+    private val transcriptAccumulator = SpeechTranscriptAccumulator()
     @Volatile
     private var sessionActive: Boolean = false
     @Volatile
@@ -49,16 +61,23 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
     private var activeAllowCloudFallback: Boolean = true
     private var watchdogRunnable: Runnable? = null
     private var restartRunnable: Runnable? = null
+    private var stopGraceRunnable: Runnable? = null
     private var stopFlushRunnable: Runnable? = null
     private var unmuteBeepRunnable: Runnable? = null
+    private var readyTimeoutRunnable: Runnable? = null
     private var emptyRestartCount: Int = 0
     private var busyRetryCount: Int = 0
+    private var cycleReady: Boolean = false
+    private var readyRetryDone: Boolean = false
     private var mutedSystemBeep: Boolean = false
     private var mutedMusicBeep: Boolean = false
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _isReadyForSpeech = MutableStateFlow(false)
+    val isReadyForSpeech: StateFlow<Boolean> = _isReadyForSpeech.asStateFlow()
 
     private val _amplitude = MutableStateFlow(0f)
     val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
@@ -87,6 +106,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
 
         // Atualiza imediatamente para a UI/bolha já entrar no estado "gravando" sem piscar
         _isListening.value = true
+        _isReadyForSpeech.value = false
         _amplitude.value = 0f
         _livePartialTranscript.value = ""
 
@@ -103,10 +123,11 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
             if (seq == sessionSequence && sessionActive && !userRequestedStop) {
                 clearPendingRunnables()
                 destroyRecognizerOnly()
-                accumulatedChunks.clear()
-                latestPartial = ""
+                transcriptAccumulator.clear()
                 emptyRestartCount = 0
                 busyRetryCount = 0
+                cycleReady = false
+                readyRetryDone = false
                 lastActivityMs = System.currentTimeMillis()
                 activeUseOnDevice = tryOnDeviceInitially
                 activeAllowCloudFallback = true
@@ -136,15 +157,23 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
 
             val sr = recognizer
             if (sr != null) {
-                runCatching { sr.stopListening() }
-                // Garante entrega em até 650ms mesmo se o engine nativo demorar a disparar onResults
+                // Dá 350ms de margem antes de cortar o microfone para a última palavra terminar de entrar no buffer
+                stopGraceRunnable?.let { mainHandler.removeCallbacks(it) }
+                stopGraceRunnable = Runnable {
+                    if (sessionActive) {
+                        runCatching { recognizer?.stopListening() }
+                    }
+                }
+                mainHandler.postDelayed(stopGraceRunnable!!, 350L)
+
+                // Aguarda até 1.6s pelo onResults final com a última sílaba antes de forçar a entrega
                 stopFlushRunnable?.let { mainHandler.removeCallbacks(it) }
                 stopFlushRunnable = Runnable {
                     if (sessionActive) {
                         finishSessionAndDeliver()
                     }
                 }
-                mainHandler.postDelayed(stopFlushRunnable!!, 650L)
+                mainHandler.postDelayed(stopFlushRunnable!!, 1600L)
             } else {
                 finishSessionAndDeliver()
             }
@@ -158,9 +187,9 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
         holdToTalkActive = false
         onResultCallback = null
         onFallbackCallback = null
-        accumulatedChunks.clear()
-        latestPartial = ""
+        transcriptAccumulator.clear()
         _isListening.value = false
+        _isReadyForSpeech.value = false
         _amplitude.value = 0f
         _livePartialTranscript.value = ""
 
@@ -181,28 +210,38 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
         if (silentRestart) {
             suppressBeepStreamsBriefly()
         }
+        cycleReady = false
+        _isReadyForSpeech.value = false
+        readyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        readyTimeoutRunnable = null
+
         runCatching {
-            val sr = if (silentRestart && recognizer != null) {
-                recognizer!!
+            // Sempre cria uma instância limpa: evita binder travado/mudo em serviços de sobreposição no Android 13/14
+            destroyRecognizerOnly()
+            val sr = if (activeUseOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
             } else {
-                destroyRecognizerOnly()
-                if (activeUseOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-                } else {
-                    SpeechRecognizer.createSpeechRecognizer(context)
-                }
+                SpeechRecognizer.createSpeechRecognizer(context)
             }
 
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (sessionActive) {
+                        cycleReady = true
+                        _isReadyForSpeech.value = true
                         _isListening.value = true
+                        readyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                        readyTimeoutRunnable = null
                     }
                 }
 
                 override fun onBeginningOfSpeech() {
                     if (sessionActive) {
+                        cycleReady = true
+                        _isReadyForSpeech.value = true
                         _isListening.value = true
+                        readyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                        readyTimeoutRunnable = null
                         lastActivityMs = System.currentTimeMillis()
                     }
                 }
@@ -220,6 +259,11 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
 
                 override fun onEndOfSpeech() {
                     _amplitude.value = 0f
+                    if (!sessionActive) return
+                    val locked = transcriptAccumulator.flushPartialOnPause()
+                    if (locked.isNotEmpty()) {
+                        _livePartialTranscript.value = locked
+                    }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -230,9 +274,9 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                         ?.trim()
                         .orEmpty()
                     if (partial.isNotEmpty()) {
-                        latestPartial = partial
-                        lastActivityMs = System.currentTimeMillis()
-                        _livePartialTranscript.value = buildCombinedTranscript()
+                        val now = System.currentTimeMillis()
+                        lastActivityMs = now
+                        _livePartialTranscript.value = transcriptAccumulator.onPartial(partial, now)
                     }
                 }
 
@@ -244,21 +288,18 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                         ?.firstOrNull()
                         ?.trim()
                         .orEmpty()
+                    val combined = transcriptAccumulator.onFinalResult(best)
                     if (best.isNotEmpty()) {
-                        appendUniqueChunk(best)
-                        latestPartial = ""
                         lastActivityMs = System.currentTimeMillis()
-                        _livePartialTranscript.value = buildCombinedTranscript()
-                    } else if (latestPartial.isNotBlank()) {
-                        appendUniqueChunk(latestPartial)
-                        latestPartial = ""
-                        _livePartialTranscript.value = buildCombinedTranscript()
+                    }
+                    if (combined.isNotEmpty()) {
+                        _livePartialTranscript.value = combined
                     }
 
                     emptyRestartCount = 0
                     busyRetryCount = 0
                     if (holdToTalkActive && !userRequestedStop) {
-                        // Mantém gravando continuamente até o usuário soltar o botão (estilo WhatsApp)
+                        // Mantém gravando continuamente até o usuário soltar o botão ou clicar em Enviar
                         scheduleCycleRestart(150L, silent = true)
                     } else {
                         finishSessionAndDeliver()
@@ -269,6 +310,12 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                     if (!sessionActive) return
                     _amplitude.value = 0f
 
+                    // SEMPRE salva o trecho parcial antes de qualquer reinício/fallback para nunca apagar a fala em pausas de silêncio
+                    val preserved = transcriptAccumulator.flushPartialOnPause()
+                    if (preserved.isNotEmpty()) {
+                        _livePartialTranscript.value = preserved
+                    }
+
                     if (activeUseOnDevice && activeAllowCloudFallback &&
                         SpeechRecognizer.isRecognitionAvailable(context) &&
                         error != SpeechRecognizer.ERROR_NO_MATCH &&
@@ -276,7 +323,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                     ) {
                         activeUseOnDevice = false
                         activeAllowCloudFallback = false
-                        scheduleCycleRestart(80L)
+                        scheduleCycleRestart(80L, silent = true)
                         return
                     }
 
@@ -288,14 +335,8 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                     ) {
                         activeUseOnDevice = true
                         activeAllowCloudFallback = false
-                        scheduleCycleRestart(80L)
+                        scheduleCycleRestart(80L, silent = true)
                         return
-                    }
-
-                    if (latestPartial.isNotBlank()) {
-                        appendUniqueChunk(latestPartial)
-                        latestPartial = ""
-                        _livePartialTranscript.value = buildCombinedTranscript()
                     }
 
                     val isBenignPause = error == SpeechRecognizer.ERROR_NO_MATCH ||
@@ -308,12 +349,12 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                     }
 
                     if (isBenignPause) {
-                        val hasAnySpeech = accumulatedChunks.isNotEmpty() || latestPartial.isNotBlank()
+                        val hasAnySpeech = transcriptAccumulator.hasSpeech()
                         if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
                             destroyRecognizerOnly()
                             if (busyRetryCount < 2) {
                                 busyRetryCount++
-                                scheduleCycleRestart(650L)
+                                scheduleCycleRestart(650L, silent = true)
                             } else if (hasAnySpeech) {
                                 finishSessionAndDeliver()
                             } else {
@@ -328,19 +369,20 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                         } else if (hasAnySpeech) {
                             finishSessionAndDeliver()
                         } else {
-                            // Sem áudio captado: encerra limpo sem reiniciar ciclo nem repetir "prun, paran"
+                            val cb = onFallbackCallback
                             cancel()
+                            cb?.invoke(describeError(error))
                         }
                         return
                     }
 
-                    // Erro real (ex.: rede/áudio): se já captou fala, entrega; senão faz fallback
-                    if (buildCombinedTranscript().isNotBlank()) {
+                    // Erro real (ex.: rede/áudio): se já captou fala, entrega; senão faz fallback com mensagem legível
+                    if (transcriptAccumulator.combinedText().isNotBlank()) {
                         finishSessionAndDeliver()
                     } else {
                         val cb = onFallbackCallback
                         cancel()
-                        cb?.invoke("Erro voz nativa ($error)")
+                        cb?.invoke(describeError(error))
                     }
                 }
 
@@ -353,6 +395,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale("pt", "BR").toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60000)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 6000)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 5500)
@@ -360,6 +403,32 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
 
             recognizer = sr
             sr.startListening(intent)
+
+            // Watchdog de inicialização: se o serviço de voz travar sem disparar onReadyForSpeech (comum em overlay), tenta recuperar
+            val readyCheck = Runnable {
+                if (!sessionActive || userRequestedStop || cycleReady) return@Runnable
+                if (!readyRetryDone) {
+                    readyRetryDone = true
+                    if (!activeUseOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+                    ) {
+                        activeUseOnDevice = true
+                        activeAllowCloudFallback = false
+                    } else if (activeUseOnDevice && SpeechRecognizer.isRecognitionAvailable(context)) {
+                        activeUseOnDevice = false
+                        activeAllowCloudFallback = false
+                    }
+                    scheduleCycleRestart(120L, silent = true)
+                } else if (transcriptAccumulator.combinedText().isNotBlank()) {
+                    finishSessionAndDeliver()
+                } else {
+                    val cb = onFallbackCallback
+                    cancel()
+                    cb?.invoke("Microfone não respondeu em segundo plano")
+                }
+            }
+            readyTimeoutRunnable = readyCheck
+            mainHandler.postDelayed(readyCheck, READY_TIMEOUT_MS)
         }.onFailure { err ->
             if (activeUseOnDevice && activeAllowCloudFallback && SpeechRecognizer.isRecognitionAvailable(context)) {
                 activeUseOnDevice = false
@@ -372,7 +441,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
                 activeUseOnDevice = true
                 activeAllowCloudFallback = false
                 scheduleCycleRestart(80L)
-            } else if (buildCombinedTranscript().isNotBlank()) {
+            } else if (transcriptAccumulator.combinedText().isNotBlank()) {
                 finishSessionAndDeliver()
             } else {
                 val cb = onFallbackCallback
@@ -401,7 +470,7 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
     private fun hasSilenceTimeoutElapsed(): Boolean {
         if (holdToTalkActive && !userRequestedStop) return false
         val elapsed = System.currentTimeMillis() - lastActivityMs
-        val hasAnyText = accumulatedChunks.isNotEmpty() || latestPartial.isNotBlank()
+        val hasAnyText = transcriptAccumulator.hasSpeech()
         val limit = if (hasAnyText) SILENCE_AFTER_SPEECH_MS else INITIAL_SILENCE_TIMEOUT_MS
         return elapsed >= limit
     }
@@ -424,44 +493,37 @@ class AndroidNativeSpeechRecognizer(private val context: Context) {
         destroyRecognizerOnly()
         restoreBeepStreams()
 
-        val finalText = buildCombinedTranscript()
-        accumulatedChunks.clear()
-        latestPartial = ""
+        val finalText = transcriptAccumulator.combinedText()
+        transcriptAccumulator.clear()
+        val resultCb = onResultCallback
+        val fallbackCb = onFallbackCallback
+        onResultCallback = null
+        onFallbackCallback = null
         _isListening.value = false
+        _isReadyForSpeech.value = false
         _amplitude.value = 0f
         _livePartialTranscript.value = ""
 
         if (finalText.isNotBlank()) {
-            onResultCallback?.invoke(finalText)
+            resultCb?.invoke(finalText)
+        } else {
+            fallbackCb?.invoke("Nenhuma fala captada")
         }
-    }
-
-    private fun appendUniqueChunk(chunk: String) {
-        val clean = chunk.trim()
-        if (clean.isEmpty()) return
-        val last = accumulatedChunks.lastOrNull()
-        if (last != null && last.equals(clean, ignoreCase = true)) return
-        accumulatedChunks.add(clean)
-    }
-
-    private fun buildCombinedTranscript(): String {
-        val parts = accumulatedChunks.toMutableList()
-        val p = latestPartial.trim()
-        if (p.isNotEmpty() && !parts.lastOrNull().equals(p, ignoreCase = true)) {
-            parts.add(p)
-        }
-        return parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
     }
 
     private fun clearPendingRunnables() {
         watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
         restartRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopGraceRunnable?.let { mainHandler.removeCallbacks(it) }
         stopFlushRunnable?.let { mainHandler.removeCallbacks(it) }
         unmuteBeepRunnable?.let { mainHandler.removeCallbacks(it) }
+        readyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         watchdogRunnable = null
         restartRunnable = null
+        stopGraceRunnable = null
         stopFlushRunnable = null
         unmuteBeepRunnable = null
+        readyTimeoutRunnable = null
     }
 
     private fun suppressBeepStreamsBriefly() {

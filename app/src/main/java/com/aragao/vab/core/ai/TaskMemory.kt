@@ -1,5 +1,6 @@
 package com.aragao.vab.core.ai
 
+import com.aragao.vab.core.markdown.BoardPatchEngine
 import com.aragao.vab.core.markdown.MarkdownBoard
 import com.aragao.vab.core.markdown.Ticket
 import java.text.Normalizer
@@ -24,6 +25,12 @@ internal class TaskMemory(history: List<String>) {
             .take(3)
             .map { it.first }
         val open = board.openTicketsWithSection().distinctBy { it.second.id }
+        val isEditOrComplete = PromptBuilder.isExistingTicketEditOrCompleteIntent(input) ||
+            casualEditCue.containsMatchIn(input)
+        if (!isEditOrComplete) {
+            val duplicates = possibleDuplicates(BoardPatchEngine.cleanSpokenTitle(input), board)
+            return Context(tickets = duplicates.take(4), facts = relevantFacts, history = emptyList())
+        }
         val openIds = open.mapTo(mutableSetOf()) { it.second.id }
         val relatedHistory = mutableListOf<Hit>()
         root?.recall(query, openIds, relatedHistory)
@@ -120,6 +127,9 @@ internal class TaskMemory(history: List<String>) {
         const val HISTORY_LIMIT = 64
 
         private val ticketId = Regex("""\(([A-Za-z0-9_-]+)\)""")
+        private val casualEditCue = Regex(
+            """(?iu)\b(?:jog(?:ar|a|ue)|pass(?:ar|a|e)|mud(?:ar|a|e)|troc(?:ar|a|ue)|empurr(?:ar|a|e)|atualiz(?:ar|a|e)|edit(?:ar|a|e))\b"""
+        )
         private val sentenceBoundary = Regex("""(?<=[.!?;])\s+|\n+""")
         private val word = Regex("""[a-z]{3,}""")
         private val identityWord = Regex("""[a-z0-9]+""")
@@ -132,7 +142,10 @@ internal class TaskMemory(history: List<String>) {
             "para", "como", "daqui", "essa", "esse", "isso", "aquela", "aquele", "aquilo", "quero",
             "preciso", "tenho", "terminei", "conclui", "finalizei", "remarcar", "remarca", "adiar", "adia",
             "mudar", "hoje", "amanha", "segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo",
-            "horas", "feira", "criado", "criada", "atualizado", "faculdade", "geral", "tambem"
+            "horas", "feira", "criado", "criada", "atualizado", "faculdade", "geral", "tambem",
+            "comer", "beber", "fazer", "comprar", "pagar", "estudar", "tomar", "mandar", "enviar",
+            "pegar", "levar", "falar", "ligar", "anotar", "anote", "anota", "criar", "abrir", "fechar",
+            "olhar", "jogar", "passar", "deixar", "entregar", "marcar", "lembrar", "noite", "tarde", "manha"
         )
 
         private fun normalize(text: String): String =

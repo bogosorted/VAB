@@ -49,7 +49,8 @@ data class QueueItemEntity(
     val validationStatus: String = "",
     val reasoningText: String = "",
     val invalidReason: String = "",
-    val manualOperationJson: String? = null
+    val manualOperationJson: String? = null,
+    val draftTicketId: String? = null
 )
 
 @Dao
@@ -82,14 +83,23 @@ interface QueueDao {
     @Update
     suspend fun update(item: QueueItemEntity)
 
+    @Query("DELETE FROM queue_items WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
     @Query("DELETE FROM queue_items WHERE status IN ('APPLIED', 'INVALID', 'UNDONE', 'FAILED', 'CANCELLED')")
     suspend fun clearFinishedHistory()
 
     @Query("UPDATE queue_items SET status = 'PENDING', errorMessage = NULL WHERE status IN ('DECIDING', 'TRANSCRIBING')")
     suspend fun recoverInterruptedItems()
+
+    @Query(
+        "UPDATE queue_items SET status = 'PENDING', errorMessage = NULL " +
+            "WHERE status = 'FAILED' AND (errorMessage LIKE '%ainda não baixado%' OR errorMessage LIKE '%não encontrado%')"
+    )
+    suspend fun requeueMissingModelItems(): Int
 }
 
-@Database(entities = [QueueItemEntity::class], version = 3, exportSchema = false)
+@Database(entities = [QueueItemEntity::class], version = 4, exportSchema = false)
 abstract class QueueDatabase : RoomDatabase() {
     abstract fun queueDao(): QueueDao
 
@@ -111,6 +121,12 @@ abstract class QueueDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE queue_items ADD COLUMN draftTicketId TEXT")
+            }
+        }
+
         fun getInstance(context: Context): QueueDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -118,7 +134,7 @@ abstract class QueueDatabase : RoomDatabase() {
                     QueueDatabase::class.java,
                     "vab_queue.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

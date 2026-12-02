@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,6 +85,7 @@ fun QueueScreen(
     onUndo: (Long) -> Unit,
     onReprocess: (Long) -> Unit,
     onCancel: (Long) -> Unit,
+    onRemove: (Long) -> Unit = {},
     onClearHistory: () -> Unit
 ) {
     val colors = VabTheme.colors
@@ -207,7 +209,8 @@ fun QueueScreen(
                         inferenceStage = if (item.status == QueueStatus.DECIDING) modelStatus.inferenceStage else AiInferenceStage.IDLE,
                         onUndo = { onUndo(item.id) },
                         onReprocess = { onReprocess(item.id) },
-                        onCancel = { onCancel(item.id) }
+                        onCancel = { onCancel(item.id) },
+                        onRemove = { onRemove(item.id) }
                     )
                 }
             }
@@ -249,10 +252,12 @@ private fun InferenceStageStepsBar(activeStage: AiInferenceStage) {
                 modifier = Modifier.weight(1f)
             ) {
                 Text(
-                    text = if (isDone) "✓ $title" else title,
+                    text = if (isDone) "✓$title" else title,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isCurrent || isDone) Color.White else colors.inkMuted,
                     maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                 )
             }
@@ -267,7 +272,8 @@ private fun QueueItemCard(
     inferenceStage: AiInferenceStage,
     onUndo: () -> Unit,
     onReprocess: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onRemove: () -> Unit
 ) {
     val colors = VabTheme.colors
     var showRawJson by remember { mutableStateOf(false) }
@@ -300,6 +306,7 @@ private fun QueueItemCard(
         QueueStatus.CANCELLED -> Triple("CANCELADO", colors.clayOrangeText, colors.clayOrangeSoft)
         else -> Triple(item.status, colors.inkMuted, colors.mutedSurface)
     }
+    val isInProgress = item.status == QueueStatus.TRANSCRIBING || item.status == QueueStatus.DECIDING
     val isCancellable = item.status in listOf(
         QueueStatus.PENDING,
         QueueStatus.TRANSCRIBING,
@@ -376,6 +383,22 @@ private fun QueueItemCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkMuted
                 )
+                if (!isInProgress) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clickable { onRemove() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Remover item da fila",
+                            tint = colors.inkMuted,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
             }
 
             if (item.contentText.isNotBlank()) {
@@ -429,12 +452,12 @@ private fun QueueItemCard(
                             Text(
                                 text = "$barStr ${inferenceStage.detailLabel}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.deepCyanText
+                                color = Color(0xFF8BE0EC)
                             )
                         }
                         Spacer(modifier = Modifier.height(5.dp))
                         val emptyStageText = when (inferenceStage) {
-                            AiInferenceStage.LOADING_MODEL -> "> Subindo Qwen3 na memória..."
+                            AiInferenceStage.LOADING_MODEL -> "> Subindo modelo local na memória..."
                             AiInferenceStage.PREFILL -> "> Lendo pedido, memórias e calendário..."
                             else -> "> Interpretando no contexto local..."
                         }

@@ -7,7 +7,13 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aragao.vab.VabApplication
+import com.aragao.vab.core.ai.CloudAiClient
+import com.aragao.vab.core.ai.CloudAiProvider
+import com.aragao.vab.core.ai.ModelDownloadCoordinator
+import com.aragao.vab.core.ai.ModelDownloadState
 import com.aragao.vab.core.ai.ModelRuntimeStatus
+import com.aragao.vab.core.ai.PendingVoiceDraft
+import com.aragao.vab.core.ai.VoiceDraftPolicy
 import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyDna
 import com.aragao.vab.core.markdown.MarkdownBoard
@@ -19,6 +25,8 @@ import com.aragao.vab.overlay.AndroidNativeSpeechRecognizer
 import com.aragao.vab.overlay.FloatingBubbleService
 import com.aragao.vab.overlay.WavAudioRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +58,7 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     val celebrationTimestampFlow: StateFlow<Long> = app.queueOrchestrator.lastCelebrationTimestamp
     val latestInvalidNoticeFlow = app.queueOrchestrator.latestInvalidNotice
     val latestMemoryNoticeFlow: StateFlow<String?> = app.queueOrchestrator.latestMemoryNotice
+    val latestPastScheduleTicketFlow = app.queueOrchestrator.latestPastScheduleTicket
     val liveThinkingFlow: StateFlow<Pair<Long, String>?> = app.queueOrchestrator.liveThinking
 
     private val _isTypingInApp = MutableStateFlow(false)
@@ -58,7 +67,11 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     val settingsFlow: StateFlow<VabSettings> = app.settingsRepository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VabSettings())
 
+    val loadedSettingsFlow: StateFlow<VabSettings?> = app.settingsRepository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val modelStatusFlow: StateFlow<ModelRuntimeStatus> = app.modelManager.runtimeStatus
+    val modelDownloadStateFlow: StateFlow<ModelDownloadState> = ModelDownloadCoordinator.state
 
     val isRecordingInApp: StateFlow<Boolean> = combine(
         inAppRecorder.isRecording,
@@ -74,8 +87,15 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     val liveSpeechPreviewFlow: StateFlow<String> = nativeSpeech.livePartialTranscript
 
+    private val _pendingVoiceDraft = MutableStateFlow<PendingVoiceDraft?>(null)
+    val pendingVoiceDraftFlow: StateFlow<PendingVoiceDraft?> = _pendingVoiceDraft.asStateFlow()
+    private var voiceDraftAutoSendJob: Job? = null
+
     private val _importingModel = MutableStateFlow(false)
     val importingModel: StateFlow<Boolean> = _importingModel.asStateFlow()
+
+    private val _cloudTestMessage = MutableStateFlow<String?>(null)
+    val cloudTestMessage: StateFlow<String?> = _cloudTestMessage.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -114,24 +134,52 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleTicket(ticketId: String) {
         viewModelScope.launch {
             app.boardRepository.toggleTicketCompleted(ticketId)
+            app.notificationCenter.scheduleNextAlarmAsync()
         }
     }
 
     fun deleteTicket(ticketId: String) {
         viewModelScope.launch {
             app.boardRepository.deleteTicket(ticketId)
+            app.notificationCenter.scheduleNextAlarmAsync()
+        }
+    }
+
+    fun clearCompletedInSection(sectionName: String) {
+        viewModelScope.launch {
+            app.boardRepository.clearCompletedInSection(sectionName)
+            app.notificationCenter.scheduleNextAlarmAsync()
         }
     }
 
     fun updateTicketSchedule(ticketId: String, deadline: String?, time: String?, reminderHours: Int) {
         viewModelScope.launch {
             app.boardRepository.updateTicketSchedule(ticketId, deadline, time, reminderHours)
+            app.notificationCenter.scheduleNextAlarmAsync()
         }
     }
 
     fun updateTicketInline(ticketId: String, title: String, notes: String, priority: Priority? = null) {
         viewModelScope.launch {
             app.boardRepository.updateTicketInline(ticketId, title, notes, priority)
+        }
+    }
+
+    fun addTicketSubTodo(ticketId: String, text: String) {
+        viewModelScope.launch {
+            app.boardRepository.addTicketSubTodo(ticketId, text)
+        }
+    }
+
+    fun toggleTicketSubTodo(ticketId: String, subTodoId: String, done: Boolean) {
+        viewModelScope.launch {
+            app.boardRepository.toggleTicketSubTodo(ticketId, subTodoId, done)
+        }
+    }
+
+    fun removeTicketSubTodo(ticketId: String, subTodoId: String) {
+        viewModelScope.launch {
+            app.boardRepository.removeTicketSubTodo(ticketId, subTodoId)
         }
     }
 
@@ -150,9 +198,31 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun enqueueQuickText(text: String) {
+    fun enqueueQuickText(
+        text: String,
+        sectionName: String = com.aragao.vab.core.markdown.BoardRepository.UNCLASSIFIED_SECTION_NAME
+    ) {
         _isTypingInApp.value = false
-        app.queueOrchestrator.enqueueText(text)
+        app.queueOrchestrator.enqueueText(text, sectionName)
+    }
+
+    fun updateCloudAiConfig(provider: String, apiKey: String, model: String, enabled: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.updateCloudAiConfig(provider, apiKey, model, enabled)
+            _cloudTestMessage.value = null
+        }
+    }
+
+    fun testCloudAiConnection(providerId: String, apiKey: String, model: String) {
+        viewModelScope.launch {
+            _cloudTestMessage.value = "Testando conexão..."
+            val provider = CloudAiProvider.fromId(providerId)
+            val result = CloudAiClient.testConnection(provider, apiKey, model)
+            _cloudTestMessage.value = result.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "Falha ao conectar." }
+            )
+        }
     }
 
     fun setTypingInApp(typing: Boolean) {
@@ -165,6 +235,19 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissMemoryNotice() {
         app.queueOrchestrator.dismissMemoryNotice()
+    }
+
+    fun dismissPastScheduleNotice() {
+        app.queueOrchestrator.dismissPastScheduleNotice()
+    }
+
+    fun exitAppCompletely(onReadyToClose: () -> Unit) {
+        viewModelScope.launch {
+            app.settingsRepository.setFloatingBubbleEnabled(false)
+            FloatingBubbleService.stop(app)
+            app.modelManager.forceReleaseAllRam()
+            onReadyToClose()
+        }
     }
 
     fun setUseNativeAndroidSpeech(enabled: Boolean) {
@@ -194,6 +277,13 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setClassroomAutoSyncMinutes(minutes: Int) {
+        viewModelScope.launch {
+            app.settingsRepository.setClassroomAutoSyncMinutes(minutes)
+            app.classroomAutoSyncManager.scheduleNextAlarmAsync()
+        }
+    }
+
     fun removeBuddyMemory(fact: String) {
         viewModelScope.launch {
             val current = app.settingsRepository.getSnapshot().buddyMemories
@@ -213,20 +303,65 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         nativeSpeech.setHoldToTalkActive(holding)
     }
 
+    fun stageVoiceDraft(spoken: String) {
+        voiceDraftAutoSendJob?.cancel()
+        val draft = VoiceDraftPolicy.createDraft(spoken) ?: return
+        _pendingVoiceDraft.value = draft
+        voiceDraftAutoSendJob = viewModelScope.launch {
+            var remaining = draft.autoSendSeconds
+            while (remaining > 0) {
+                delay(1000L)
+                remaining -= 1
+                val current = _pendingVoiceDraft.value ?: return@launch
+                if (current.id != draft.id) return@launch
+                if (remaining > 0) {
+                    _pendingVoiceDraft.value = current.copy(autoSendSeconds = remaining)
+                }
+            }
+            confirmPendingVoiceDraftNow()
+        }
+    }
+
+    fun confirmPendingVoiceDraftNow() {
+        voiceDraftAutoSendJob?.cancel()
+        val draft = _pendingVoiceDraft.value ?: return
+        _pendingVoiceDraft.value = null
+        app.queueOrchestrator.enqueueText(draft.text)
+    }
+
+    fun cancelPendingVoiceDraft() {
+        voiceDraftAutoSendJob?.cancel()
+        _pendingVoiceDraft.value = null
+    }
+
+    fun takePendingVoiceDraftForEdit(): String? {
+        voiceDraftAutoSendJob?.cancel()
+        val draft = _pendingVoiceDraft.value ?: return null
+        _pendingVoiceDraft.value = null
+        return draft.text
+    }
+
     fun startInAppVoiceRecording(holdToTalk: Boolean = true): Boolean {
         if (nativeSpeech.isListening.value || inAppRecorder.isRecording.value) return true
+        confirmPendingVoiceDraftNow()
         voiceCancelledByUser = false
         val preferNative = settingsFlow.value.useNativeAndroidSpeech
         if (preferNative && nativeSpeech.isAvailable()) {
             val started = nativeSpeech.startListening(
                 onFinalTranscript = { spoken ->
                     if (!voiceCancelledByUser) {
-                        app.queueOrchestrator.enqueueText(spoken)
+                        val clean = spoken.trim()
+                        if (clean.isNotEmpty()) {
+                            app.queueOrchestrator.enqueueText(clean)
+                        }
                     }
                 },
-                onError = {
-                    // Fallback automático para gravação WAV + Whisper caso voz nativa falhe (nunca após cancelamento)
-                    if (!voiceCancelledByUser) {
+                onError = { reason ->
+                    // Fallback automático para gravação WAV + Whisper somente se houver modelo Whisper instalado e não for silêncio simples
+                    if (!voiceCancelledByUser &&
+                        app.modelManager.hasWhisperModel() &&
+                        !reason.contains("Nenhuma fala", ignoreCase = true)
+                    ) {
                         inAppRecorder.startRecording()
                     }
                 },
@@ -285,6 +420,10 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         app.queueOrchestrator.cancelItem(itemId)
     }
 
+    fun removeQueueItem(itemId: Long) {
+        app.queueOrchestrator.removeQueueItem(itemId)
+    }
+
     internal fun chooseTask(itemId: Long, expectedReview: String, targetId: String?) {
         app.queueOrchestrator.chooseTask(itemId, expectedReview, targetId)
     }
@@ -306,9 +445,45 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startRecommendedModelDownload() {
+        ModelDownloadCoordinator.startRecommendedDownload(app)
+    }
+
+    fun cancelRecommendedModelDownload() {
+        ModelDownloadCoordinator.cancelDownload(app)
+    }
+
+    fun completeOnboarding(
+        sections: List<SectionRuleConfig>,
+        personalContext: String,
+        initialMemories: List<String>,
+        preferredReminderDays: Set<Int>,
+        preferredReminderTimes: List<String>
+    ) {
+        viewModelScope.launch {
+            app.settingsRepository.updateSections(sections)
+            app.boardRepository.syncConfiguredSectionsToBoard(sections)
+            app.settingsRepository.updatePersonalContext(personalContext)
+            app.settingsRepository.updatePreferredReminderSchedule(preferredReminderDays, preferredReminderTimes)
+            if (initialMemories.isNotEmpty()) {
+                val existing = app.settingsRepository.getSnapshot().buddyMemories
+                val merged = (existing + initialMemories).distinctBy { it.lowercase() }
+                app.settingsRepository.updateBuddyMemories(merged)
+            }
+            app.settingsRepository.setOnboardingCompleted(true)
+            app.notificationCenter.scheduleNextAlarmAsync()
+        }
+    }
+
+    fun reopenOnboarding() {
+        viewModelScope.launch {
+            app.settingsRepository.setOnboardingCompleted(false)
+        }
+    }
+
     fun addSectionTab(name: String, description: String) {
         val cleanName = name.trim()
-        if (cleanName.isEmpty()) return
+        if (cleanName.isEmpty() || cleanName.equals("Todos", ignoreCase = true)) return
         viewModelScope.launch {
             val current = app.settingsRepository.getSnapshot().sections
             if (current.any { it.name.equals(cleanName, ignoreCase = true) }) return@launch
@@ -350,6 +525,12 @@ class VabViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 FloatingBubbleService.stop(app)
             }
+        }
+    }
+
+    fun setSilentTaskCreatedNotification(silent: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.setSilentTaskCreatedNotification(silent)
         }
     }
 

@@ -5,7 +5,8 @@ import kotlin.math.abs
 object MarkdownParser {
     private val sectionHeaderRegex = Regex("""^##\s+(.+?)\s*$""")
     private val taskLineRegex = Regex("""^-\s*\[([ xX])]\s*(.+)$""")
-    private val priorityPrefixRegex = Regex("""^\*\*\[(P[123])]\*\*\s*""")
+    private val subTodoLineRegex = Regex("""^(?: {2,}|\t+)-\s*\[([ xX])]\s*(.+)$""")
+    private val priorityPrefixRegex = Regex("""^\*\*\[(P[123?])]\*\*\s*""")
     private val idCommentRegex = Regex("""<!--\s*id:([a-zA-Z0-9_-]+)\s*-->""")
     private val dueEmojiRegex = Regex("""📅\s*(\d{4}-\d{2}-\d{2})""")
     private val timeEmojiRegex = Regex("""⏰\s*(\d{2}:\d{2})""")
@@ -109,6 +110,23 @@ object MarkdownParser {
                 continue
             }
 
+            val subTodoMatch = if (currentTicket != null) subTodoLineRegex.matchEntire(rawLine.trimEnd()) else null
+            if (subTodoMatch != null && currentTicket != null) {
+                val done = subTodoMatch.groupValues[1].equals("x", ignoreCase = true)
+                val cleanSubText = sanitizeSubTodoText(subTodoMatch.groupValues[2])
+                if (cleanSubText.isNotEmpty()) {
+                    val subIdx = currentTicket!!.subTodos.size
+                    currentTicket!!.subTodos.add(
+                        TicketSubTodo(
+                            id = "${currentTicket!!.id}_st_$subIdx",
+                            text = cleanSubText,
+                            done = done
+                        )
+                    )
+                }
+                continue
+            }
+
             val trimmedStart = rawLine.trimStart()
             if (currentTicket != null && trimmedStart.startsWith(">")) {
                 val noteLine = trimmedStart.removePrefix(">").trimStart()
@@ -168,7 +186,7 @@ object MarkdownParser {
                 val check = if (ticket.completed) "x" else " "
                 val safeId = ticket.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "").ifEmpty { "t_0000" }
                 sb.append("- [").append(check).append("] **[")
-                    .append(ticket.priority.name).append("]** ")
+                    .append(ticket.priority.label).append("]** ")
                     .append(sanitizeTicketTitle(ticket.title))
 
                 val cleanDeadline = ticket.deadline?.trim()?.takeIf { it.matches(Regex("""\d{4}-\d{2}-\d{2}""")) }
@@ -193,6 +211,13 @@ object MarkdownParser {
                 if (cleanNotes.isNotEmpty()) {
                     cleanNotes.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { noteLine ->
                         sb.append("  > ").appendLine(noteLine)
+                    }
+                }
+                for (sub in ticket.subTodos) {
+                    val cleanSub = sanitizeSubTodoText(sub.text)
+                    if (cleanSub.isNotEmpty()) {
+                        val subCheck = if (sub.done) "x" else " "
+                        sb.append("  - [").append(subCheck).append("] ").appendLine(cleanSub)
                     }
                 }
             }
@@ -221,7 +246,7 @@ object MarkdownParser {
         return raw
             .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
             .replace(Regex("""[\r\n\t\x00-\x1F\x7F]+"""), " ")
-            .replace(Regex("""\*\*\[P[123]]\*\*"""), " ")
+            .replace(Regex("""\*\*\[P[123?]]\*\*"""), " ")
             .replace(Regex("""📅\s*\d{4}-\d{2}-\d{2}"""), " ")
             .replace(Regex("""⏰\s*\d{2}:\d{2}"""), " ")
             .replace(Regex("""🔔\s*-?\d+\s*(?:m|min|h|d)"""), " ")
@@ -254,6 +279,16 @@ object MarkdownParser {
             .joinToString("\n")
     }
 
+    fun sanitizeSubTodoText(raw: String): String {
+        return raw
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("""[\r\n\t\x00-\x1F\x7F]+"""), " ")
+            .replace(Regex("""^-\s*\[[ xX]]\s*"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+            .take(160)
+    }
+
     private fun generateDeterministicId(seedText: String, index: Int): String {
         val hash = abs((seedText + "#$index").hashCode()).toString(16).take(4).padStart(4, '0')
         return "t_$hash"
@@ -280,6 +315,7 @@ object MarkdownParser {
         val reminderHours: Int
     ) {
         val noteLines = mutableListOf<String>()
+        val subTodos = mutableListOf<TicketSubTodo>()
 
         fun build() = Ticket(
             id = id,
@@ -289,7 +325,8 @@ object MarkdownParser {
             deadline = deadline,
             time = time,
             reminderHours = reminderHours,
-            notes = noteLines.joinToString("\n")
+            notes = noteLines.joinToString("\n"),
+            subTodos = subTodos.toList()
         )
     }
 }

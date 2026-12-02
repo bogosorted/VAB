@@ -25,7 +25,7 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
             """(?iu)^(?:(?:quero|preciso|por\s+favor)\s+)?(?:atualiz(?:ar|a|e)|edit(?:ar|a|e))\s+(?:[oa]\s+(?:ticket|tarefa)\s+)?(.+)$"""
         )
         private val scheduleStart = Regex(
-            """(?iu)(?:^|\s+)(?:(?:para|pr[ao]|at[eé]|na|no|pras)\s+)?(?=(?:segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo|hoje|amanh[aã]|depois\s+de\s+amanh[aã]|[aà]s\s+\d|20\d{2}-\d{2}-\d{2}|\d{1,2}(?:[:h/]\d{0,2}|\s*(?:am|pm)\b))\b)"""
+            """(?iu)(?:^|\s+)(?:(?:para|pr[ao]|at[eé]|na|no|pras)\s+)?(?=(?:segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo|hoje|amanh[aã]|depois\s+de\s+amanh[aã]|(?:em|daqui(?:\s+a)?)\s+(?:meia\s+hora|(?:um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|quinze|vinte|trinta|\d{1,3})\s*(?:min(?:utos?)?|h(?:oras?)?|dias?)\b)|[aà]s\s+\d|20\d{2}-\d{2}-\d{2}|\d{1,2}(?:[:h/]\d{0,2}|\s*(?:am|pm)\b))\b)"""
         )
 
         fun resolveDecision(
@@ -34,13 +34,15 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
             sections: List<SectionRuleConfig>,
             today: LocalDate,
             payload: DecisionPayload,
-            history: List<String> = emptyList()
+            history: List<String> = emptyList(),
+            now: LocalTime = LocalTime.now()
         ): TaskDecision {
-            val current = BoardPatchEngine.stripCancelledSelfCorrection(input)
+            val cleanedInput = VoiceDraftPolicy.cleanAsrTranscript(input)
+            val current = BoardPatchEngine.stripCancelledSelfCorrection(cleanedInput)
             val clauses = BoardPatchEngine.splitCompoundClauses(current)
             val memory = TaskMemory(history)
-            val repaired = BoardPatchEngine.rescueFalseInvalidIfNeeded(input, payload, sections, today, board)
-            if (BoardPatchEngine.isDismissedCapture(input)) return TaskDecision(repaired)
+            val repaired = BoardPatchEngine.rescueFalseInvalidIfNeeded(cleanedInput, payload, sections, today, board)
+            if (BoardPatchEngine.isDismissedCapture(cleanedInput)) return TaskDecision(repaired)
             val open = board.openTicketsWithSection().associate { (section, ticket) -> ticket.id to (section to ticket) }
             val proposed = repaired.operations.withIndex().groupBy { (index, operation) ->
                 clauses.singleOrNull() ?: BoardPatchEngine.resolveClauseForOperation(
@@ -64,14 +66,16 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
             }
 
             for (clause in clauses.distinct()) {
-                val date = BoardPatchEngine.extractExplicitDeadlineFromText(clause, today)
-                val time = BoardPatchEngine.extractExplicitTimeFromText(clause)
+                val relative = BoardPatchEngine.extractRelativeScheduleFromText(clause, today, now)
+                val date = BoardPatchEngine.extractExplicitDeadlineFromText(clause, today) ?: relative?.first
+                val time = BoardPatchEngine.extractExplicitTimeFromText(clause) ?: relative?.second
                 val completion = complete.matchEntire(clause)?.groupValues?.get(1)
                 val shift = reschedule.matchEntire(clause)?.groupValues?.get(1)
                     ?: casualReschedule.matchEntire(clause)?.takeIf { match ->
                         val schedule = match.groupValues[2]
                         BoardPatchEngine.extractExplicitDeadlineFromText(schedule, today) != null ||
-                            BoardPatchEngine.extractExplicitTimeFromText(schedule) != null
+                            BoardPatchEngine.extractExplicitTimeFromText(schedule) != null ||
+                            BoardPatchEngine.extractRelativeScheduleFromText(schedule, today, now) != null
                     }?.groupValues?.get(1)
                 val exactEdit = when {
                     completion != null -> "complete" to completion
@@ -86,8 +90,11 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
                     continue
                 }
                 val modelOperations = proposed[clause].orEmpty().map { it.value }.distinct()
+                val hasExplicitEditIntent = PromptBuilder.isExistingTicketEditOrCompleteIntent(clause) ||
+                    editTicket.matches(clause) || casualReschedule.matches(clause)
                 val clauseOperations = if (
-                    BoardPatchEngine.isNewTaskRequest(clause) && !editTicket.matches(clause) &&
+                    (BoardPatchEngine.isNewTaskRequest(clause) || !hasExplicitEditIntent) &&
+                    !editTicket.matches(clause) &&
                     modelOperations.any { it.op != "create" }
                 ) {
                     modelOperations.filter { it.op == "create" }.ifEmpty {
@@ -100,7 +107,9 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
                 for (operation in clauseOperations) {
                     if (operation.op == "create") {
                         val title = operation.title?.takeIf(String::isNotBlank) ?: continue
+                        if (BoardPatchEngine.isMetaCommandOnlyTitle(title)) continue
                         val anchoredTitle = withoutSchedule(BoardPatchEngine.anchorTitleToWhisperInput(title, clause))
+                        if (BoardPatchEngine.isMetaCommandOnlyTitle(anchoredTitle)) continue
                         val identity = Triple(TaskMemory.identityTerms(anchoredTitle), date ?: operation.deadline, time ?: operation.time)
                         if (!createdTasks.add(identity)) continue
                         val duplicates = memory.possibleDuplicates(anchoredTitle, board)
@@ -153,12 +162,51 @@ internal data class TaskInferenceInput(val system: String, val user: String, val
             today: LocalDate,
             now: LocalTime
         ): TaskInferenceInput {
-            val current = BoardPatchEngine.stripCancelledSelfCorrection(input)
+            val cleanedInput = VoiceDraftPolicy.cleanAsrTranscript(input)
+            val current = BoardPatchEngine.stripCancelledSelfCorrection(cleanedInput)
             val context = TaskMemory(history).context(current, board, memories)
+            val clauses = BoardPatchEngine.splitCompoundClauses(current)
+            val hasExtraActionVerb = Regex(
+                """(?iu)\b(?:tamb[eé]m|e\s+(?:comprar|pagar|estudar|fazer|ir|ligar|mandar|enviar|levar|entregar|marcar|revisar|lavar|limpar|buscar|pegar|ler|ver|terminar|concluir|remarcar|adiar))\b"""
+            ).containsMatchIn(current)
+            val maxOps = if (clauses.size == 1 && !hasExtraActionVerb) 1 else (clauses.size + 1).coerceIn(2, 6)
+            val relativeSchedule = if (maxOps == 1) {
+                BoardPatchEngine.extractRelativeScheduleFromText(current, today, now)
+            } else {
+                null
+            }
+            val detectedTime = if (maxOps == 1) {
+                BoardPatchEngine.extractExplicitTimeFromText(current) ?: relativeSchedule?.second
+            } else {
+                null
+            }
+            val detectedDate = if (maxOps == 1) {
+                BoardPatchEngine.extractExplicitDeadlineFromText(current, today)
+                    ?: relativeSchedule?.first
+                    ?: detectedTime?.let { hhmm ->
+                        if (!BoardPatchEngine.hasExplicitDateReference(current)) {
+                            val parsed = runCatching { LocalTime.parse(hhmm) }.getOrNull()
+                            if (parsed != null && !parsed.isAfter(now)) today.plusDays(1).toString() else today.toString()
+                        } else null
+                    }
+            } else {
+                null
+            }
             return TaskInferenceInput(
-                system = PromptBuilder.buildSystemPrompt(sections, personal, today, now, context.facts),
-                user = PromptBuilder.buildTaskUserPrompt(current, context),
-                grammar = GbnfGrammarBuilder.build(sections.map { it.name }, context.tickets.map { it.second.id })
+                system = PromptBuilder.buildSystemPrompt(
+                    sections = sections,
+                    userPersonalContext = personal,
+                    today = today,
+                    nowTime = now,
+                    buddyMemories = context.facts,
+                    hasExistingCandidates = context.tickets.isNotEmpty() || context.history.isNotEmpty()
+                ),
+                user = PromptBuilder.buildTaskUserPrompt(current, context, detectedDate, detectedTime),
+                grammar = GbnfGrammarBuilder.build(
+                    sectionNames = sections.map { it.name },
+                    openTicketIds = context.tickets.map { it.second.id },
+                    maxOperations = maxOps
+                )
             )
         }
     }

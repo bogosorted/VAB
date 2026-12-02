@@ -73,6 +73,37 @@ object OverlayBoundsCalculator {
         }
     }
 
+    fun targetAssistiveRestX(screenWidthPx: Int, bubbleSizePx: Int, edgeMarginPx: Int, onRight: Boolean): Int {
+        return if (onRight) {
+            (screenWidthPx - bubbleSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        } else {
+            edgeMarginPx
+        }
+    }
+
+    /**
+     * Posição vertical inicial no quadrante superior esquerdo, um pouco mais perto do meio do que do topo (~36%).
+     */
+    fun initialAssistiveRestingY(
+        screenHeightPx: Int,
+        statusBarHeightPx: Int,
+        navBarHeightPx: Int,
+        viewHeightPx: Int,
+        topMarginPx: Int,
+        bottomMarginPx: Int
+    ): Int {
+        val target = (screenHeightPx * 0.36f).toInt()
+        return clampY(
+            y = target,
+            screenHeightPx = screenHeightPx,
+            statusBarHeightPx = statusBarHeightPx,
+            navBarHeightPx = navBarHeightPx,
+            viewHeightPx = viewHeightPx,
+            topMarginPx = topMarginPx,
+            bottomMarginPx = bottomMarginPx
+        )
+    }
+
     fun resolvePillMode(isRecording: Boolean, activeJobCount: Int): OverlayPillMode = when {
         isRecording -> OverlayPillMode.RECORDING
         activeJobCount > 0 -> OverlayPillMode.ACTIVE_JOB

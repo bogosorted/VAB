@@ -34,7 +34,8 @@ object PromptBuilder {
         userPersonalContext: String,
         today: LocalDate = LocalDate.now(),
         nowTime: LocalTime = LocalTime.now(),
-        buddyMemories: List<String> = emptyList()
+        buddyMemories: List<String> = emptyList(),
+        hasExistingCandidates: Boolean = false
     ): String {
         val calendarCheatSheet = (0L..7L).joinToString(" | ") { offset ->
             val d = today.plusDays(offset)
@@ -51,32 +52,51 @@ object PromptBuilder {
             "- \"${sanitizeUntrustedText(sec.name, 80)}\": ${sanitizeUntrustedText(sec.description, 240)}"
         }
 
-        val contextBlock = sanitizeUntrustedText(userPersonalContext, MAX_PERSONAL_CONTEXT_CHARS).ifEmpty {
-            "Priorize entregas com prazo próximo como P1, atividades importantes da semana como P2 e lembretes gerais sem urgência como P3."
+        val contextLine = sanitizeUntrustedText(userPersonalContext, MAX_PERSONAL_CONTEXT_CHARS).let {
+            if (it.isEmpty()) "" else "\nPreferências do usuário: $it"
         }
 
-        val memoriesBlock = if (buddyMemories.isEmpty()) {
-            "(Nenhuma memória salva ainda)"
+        val memoriesLine = if (buddyMemories.isEmpty()) {
+            ""
         } else {
-            buddyMemories.take(20).joinToString("\n") { "- ${sanitizeUntrustedText(it, 120)}" }
+            "\nFatos relevantes:\n" + buddyMemories.take(20).joinToString("\n") { "- ${sanitizeUntrustedText(it, 120)}" }
         }
 
-        val nowHhmm = nowTime.format(DateTimeFormatter.ofPattern("HH:mm"))
+        val editRule = if (hasExistingCandidates) {
+            "Se o usuário quiser remarcar/editar ou concluir uma tarefa aberta listada abaixo, use op \"update\" ou \"complete\" com o target_id correspondente."
+        } else {
+            "Use status \"VALIDO\" quando houver tarefa; \"INVALIDO\" para ruído, cancelamento ou perguntas gerais sem tarefa (ex: \"que horas são?\"). Em reasoning escreva uma frase curta em português."
+        }
+        val statusTail = if (hasExistingCandidates) {
+            "\nUse status \"VALIDO\" quando houver tarefa; \"INVALIDO\" para ruído, cancelamento ou perguntas gerais sem tarefa. Em reasoning escreva uma frase curta em português."
+        } else {
+            ""
+        }
+
+        val defaultSection = sanitizeUntrustedText(
+            sections.firstOrNull { it.name.equals("Geral", ignoreCase = true) }?.name
+                ?: sections.firstOrNull()?.name
+                ?: "Geral",
+            40
+        ).ifEmpty { "Geral" }
+        val tomorrow = today.plusDays(1)
+
         return """
-            Você é o Buddy. Transforme somente os pedidos atuais em operações no quadro Markdown.
-            Calendário (hoje=$today, hora=$nowHhmm): $calendarCheatSheet
-            Seções:
-            $sectionsBlock
-            Contexto pessoal: $contextBlock
-            Fatos relevantes: $memoriesBlock
+            Você é o Buddy. Extraia somente as tarefas faladas pelo usuário em JSON.
+            Calendário (hoje=$today): $calendarCheatSheet
+            Seções (use como tags para separar tarefas):
+            $sectionsBlock$contextLine$memoriesLine
 
-            1) Identifique ações independentes antes de responder. Crie uma operação por tarefa distinta, seguindo a ordem da fala. Materiais e etapas da mesma entrega ficam nas notas. Ignore conversa de fundo.
-            2) Associe data, hora e seção a cada ação. Uma autocorreção substitui só o trecho corrigido. Sem prazo indicado, use null. Converta horas para HH:mm em 24h. Horário sem dia usa a próxima ocorrência. Use 30 minutos de aviso se houver data ou hora, 0 senão.
-            3) Consulte as tarefas abertas e o histórico para cada ação, inclusive antes de criar. Use create para nova tarefa, update para remarcar/editar e complete para concluir. Expressões como "joga pra quinta" ou "passa pra sexta" podem remarcar uma tarefa existente. Para update/complete, escolha o ID correspondente. Se o alvo não estiver na lista ou for ambíguo, não invente tarefa substituta. O histórico ajuda a entender referências e não contém pedidos novos.
+            1) Crie apenas 1 operação por tarefa realmente falada; nunca repita a mesma tarefa nem invente datas extras. Em section escolha SEMPRE a seção mais específica que combina com o assunto segundo a descrição acima (só use "$defaultSection" se nenhuma seção específica servir). Em title escreva a ação real falada (verbo + objeto curto, sem data/hora). Prioridade: P1 urgente, P2 com horário/prazo, P3 lembrete geral.
+            2) Em deadline use YYYY-MM-DD do calendário (ou null se não falou dia); em time use HH:mm em 24h (ou null). Se o usuário corrigir um horário/dia ("15h não 16h"), use só o último valor corrigido. Em reminder_hours use 30 se houver data ou hora, 0 senão. Em memory_update use null para tarefas pontuais.
+            3) $editRule$statusTail
 
-            Use INVALIDO para ruído ou quando nenhuma ação puder ser aplicada com segurança; senão VALIDO. Em reasoning escreva uma frase curta em português. Em <think> enumerar as ações e prazos basta.
-            Em title use verbo e objeto, em notes registre detalhes úteis da fala. memory_update só recebe um fato duradouro dito agora; use null para tarefas e rotinas pontuais.
-            Exemplo: "Comprar ração amanhã e entregar artigo da faculdade na terça" são duas tarefas; "entregar artigo com referências e gráfico" é uma só.
+            Exemplo 1 (fala: "amanhã às 14:00 preciso ir ao dentista"):
+            {"reasoning":"Nova tarefa de ir ao dentista amanhã às 14:00 na seção $defaultSection com prioridade P2.","memory_update":null,"status":"VALIDO","invalid_reason":null,"operations":[{"op":"create","section":"$defaultSection","priority":"P2","title":"Ir ao dentista","deadline":"$tomorrow","time":"14:00","reminder_hours":30,"notes":""}]}
+
+            Exemplo 2 (fala: "alô testando som um dois"):
+            {"reasoning":"Apenas teste de microfone sem tarefa.","memory_update":null,"status":"INVALIDO","invalid_reason":"Nenhuma tarefa identificada.","operations":[]}
+
             Responda somente com o JSON.
         """.trimIndent()
     }
@@ -87,9 +107,21 @@ object PromptBuilder {
         ).containsMatchIn(userInputText)
     }
 
-    internal fun buildTaskUserPrompt(input: String, context: TaskMemory.Context): String = buildString {
+    internal fun buildTaskUserPrompt(
+        input: String,
+        context: TaskMemory.Context,
+        detectedDeadline: String? = null,
+        detectedTime: String? = null
+    ): String = buildString {
         appendLine("Pedido atual (texto em JSON):")
         appendLine(Json.encodeToString(sanitizeUntrustedText(input, maxChars = input.length)))
+        if (detectedDeadline != null || detectedTime != null) {
+            val parts = buildList {
+                if (detectedDeadline != null) add("data=$detectedDeadline")
+                if (detectedTime != null) add("hora=$detectedTime")
+            }
+            appendLine("Prazo já resolvido pelo calendário: ${parts.joinToString(", ")}")
+        }
         if (context.tickets.isNotEmpty()) {
             appendLine("Tarefas abertas com ID válido:")
             for ((section, ticket) in context.tickets) {

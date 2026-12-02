@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -28,19 +29,46 @@ data class VabSettings(
     val useNativeAndroidSpeech: Boolean = true,
     val buddyMemories: List<String> = emptyList(),
     val facePatternName: String = "BLINK_CYCLE",
-    val darkBrandIcon: Boolean = true,
-    val darkTheme: Boolean = true
+    val darkBrandIcon: Boolean = false,
+    val darkTheme: Boolean = false,
+    val silentTaskCreatedNotification: Boolean = false,
+    val classroomAutoSyncMinutes: Int = 60,
+    val cloudApiProvider: String = "gemini",
+    val cloudApiKey: String = "",
+    val cloudApiModel: String = "",
+    val useCloudAiWhenAvailable: Boolean = true,
+    val onboardingCompleted: Boolean = false,
+    val preferredReminderDays: Set<Int> = emptySet(),
+    val preferredReminderTimes: List<String> = emptyList()
 ) {
     companion object {
         const val DEFAULT_PERSONAL_CONTEXT =
-            "Sou estudante universitário. Priorize entregas e provas com prazo próximo como P1, tarefas importantes da semana como P2 e lembretes gerais sem urgência como P3."
+            "Priorize entregas, provas e compromissos com prazo próximo como P1, tarefas importantes da semana como P2 e lembretes gerais sem urgência como P3."
 
-        fun defaultSections(): List<SectionRuleConfig> = listOf(
+        val PRESET_PRIORITY_SECTIONS: List<SectionRuleConfig> = listOf(
+            SectionRuleConfig(
+                name = "Trabalho",
+                description = "Demandas profissionais, reuniões, entregas, clientes e projetos do trabalho."
+            ),
+            SectionRuleConfig(
+                name = "Estudo",
+                description = "Estudos, cursos, leituras, revisões, prática e preparo para provas."
+            ),
+            SectionRuleConfig(
+                name = "Faculdade",
+                description = "Aulas, provas, trabalhos, matérias, entregas acadêmicas e tarefas da faculdade."
+            ),
+            SectionRuleConfig(
+                name = "Exercício",
+                description = "Treinos, academia, corrida, esportes, saúde física e rotina de exercícios."
+            ),
             SectionRuleConfig(
                 name = "Geral",
-                description = "Tarefas, prazos, compromissos, estudos e anotações do dia a dia."
+                description = "Lembretes do dia a dia, compras, casa, compromissos pessoais e tarefas avulsas."
             )
         )
+
+        fun defaultSections(): List<SectionRuleConfig> = PRESET_PRIORITY_SECTIONS
     }
 }
 
@@ -61,6 +89,15 @@ class SettingsRepository(private val context: Context) {
         val FACE_PATTERN: Preferences.Key<String> = stringPreferencesKey("face_pattern_name")
         val DARK_BRAND_ICON: Preferences.Key<Boolean> = booleanPreferencesKey("dark_brand_icon")
         val DARK_THEME: Preferences.Key<Boolean> = booleanPreferencesKey("dark_theme")
+        val SILENT_TASK_CREATED_NOTIF: Preferences.Key<Boolean> = booleanPreferencesKey("silent_task_created_notification")
+        val CLASSROOM_AUTO_SYNC_MINUTES: Preferences.Key<Int> = intPreferencesKey("classroom_auto_sync_minutes")
+        val CLOUD_API_PROVIDER: Preferences.Key<String> = stringPreferencesKey("cloud_api_provider")
+        val CLOUD_API_KEY: Preferences.Key<String> = stringPreferencesKey("cloud_api_key")
+        val CLOUD_API_MODEL: Preferences.Key<String> = stringPreferencesKey("cloud_api_model")
+        val USE_CLOUD_AI: Preferences.Key<Boolean> = booleanPreferencesKey("use_cloud_ai_when_available")
+        val ONBOARDING_COMPLETED: Preferences.Key<Boolean> = booleanPreferencesKey("onboarding_completed")
+        val PREFERRED_REMINDER_DAYS: Preferences.Key<String> = stringPreferencesKey("preferred_reminder_days")
+        val PREFERRED_REMINDER_TIMES: Preferences.Key<String> = stringPreferencesKey("preferred_reminder_times")
     }
 
     val settingsFlow: Flow<VabSettings> = context.vabDataStore.data.map { prefs ->
@@ -75,6 +112,19 @@ class SettingsRepository(private val context: Context) {
                 !fact.equals("Você tem um carro", ignoreCase = true)
         }
 
+        val reminderDays = prefs[Keys.PREFERRED_REMINDER_DAYS]
+            ?.split(",")
+            ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }
+            ?.toSet()
+            .orEmpty()
+        val reminderTimes = prefs[Keys.PREFERRED_REMINDER_TIMES]
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.matches(Regex("""([01]\d|2[0-3]):[0-5]\d""")) }
+            ?.distinct()
+            ?.sorted()
+            .orEmpty()
+
         VabSettings(
             sections = sections,
             personalContext = prefs[Keys.PERSONAL_CONTEXT] ?: VabSettings.DEFAULT_PERSONAL_CONTEXT,
@@ -86,17 +136,45 @@ class SettingsRepository(private val context: Context) {
             useNativeAndroidSpeech = prefs[Keys.USE_NATIVE_SPEECH] ?: true,
             buddyMemories = memories,
             facePatternName = prefs[Keys.FACE_PATTERN] ?: "BLINK_CYCLE",
-            darkBrandIcon = prefs[Keys.DARK_BRAND_ICON] ?: true,
-            darkTheme = prefs[Keys.DARK_THEME] ?: true
+            darkBrandIcon = prefs[Keys.DARK_BRAND_ICON] ?: false,
+            darkTheme = prefs[Keys.DARK_THEME] ?: false,
+            silentTaskCreatedNotification = prefs[Keys.SILENT_TASK_CREATED_NOTIF] ?: false,
+            classroomAutoSyncMinutes = prefs[Keys.CLASSROOM_AUTO_SYNC_MINUTES] ?: 60,
+            cloudApiProvider = prefs[Keys.CLOUD_API_PROVIDER]?.takeIf { it.isNotBlank() } ?: "gemini",
+            cloudApiKey = prefs[Keys.CLOUD_API_KEY].orEmpty(),
+            cloudApiModel = prefs[Keys.CLOUD_API_MODEL].orEmpty(),
+            useCloudAiWhenAvailable = prefs[Keys.USE_CLOUD_AI] ?: true,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            preferredReminderDays = reminderDays,
+            preferredReminderTimes = reminderTimes
         )
     }
 
     suspend fun getSnapshot(): VabSettings = settingsFlow.first()
 
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.vabDataStore.edit { prefs ->
+            prefs[Keys.ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun updatePreferredReminderSchedule(days: Set<Int>, times: List<String>) {
+        val cleanDays = days.filter { it in 1..7 }.sorted()
+        val cleanTimes = times
+            .map { it.trim() }
+            .filter { it.matches(Regex("""([01]\d|2[0-3]):[0-5]\d""")) }
+            .distinct()
+            .sorted()
+        context.vabDataStore.edit { prefs ->
+            prefs[Keys.PREFERRED_REMINDER_DAYS] = cleanDays.joinToString(",")
+            prefs[Keys.PREFERRED_REMINDER_TIMES] = cleanTimes.joinToString(",")
+        }
+    }
+
     suspend fun updateSections(sections: List<SectionRuleConfig>) {
         val clean = sections
             .map { it.copy(name = it.name.trim(), description = it.description.trim()) }
-            .filter { it.name.isNotEmpty() }
+            .filter { it.name.isNotEmpty() && !it.name.equals("Todos", ignoreCase = true) }
             .distinctBy { it.name.lowercase() }
             .ifEmpty { VabSettings.defaultSections() }
 
@@ -185,6 +263,32 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDarkTheme(dark: Boolean) {
         context.vabDataStore.edit { prefs ->
             prefs[Keys.DARK_THEME] = dark
+        }
+    }
+
+    suspend fun setSilentTaskCreatedNotification(silent: Boolean) {
+        context.vabDataStore.edit { prefs ->
+            prefs[Keys.SILENT_TASK_CREATED_NOTIF] = silent
+        }
+    }
+
+    suspend fun setClassroomAutoSyncMinutes(minutes: Int) {
+        context.vabDataStore.edit { prefs ->
+            prefs[Keys.CLASSROOM_AUTO_SYNC_MINUTES] = minutes.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun updateCloudAiConfig(
+        provider: String,
+        apiKey: String,
+        model: String,
+        enabled: Boolean
+    ) {
+        context.vabDataStore.edit { prefs ->
+            prefs[Keys.CLOUD_API_PROVIDER] = provider.trim().ifBlank { "gemini" }
+            prefs[Keys.CLOUD_API_KEY] = apiKey.trim()
+            prefs[Keys.CLOUD_API_MODEL] = model.trim()
+            prefs[Keys.USE_CLOUD_AI] = enabled
         }
     }
 }

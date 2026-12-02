@@ -1,6 +1,7 @@
 package com.aragao.vab.ui
 
 import android.accounts.Account
+import android.accounts.AccountManager
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
@@ -13,21 +14,23 @@ import com.aragao.vab.core.classroom.ClassroomWork
 import com.aragao.vab.data.classroom.ClassroomApi
 import com.aragao.vab.data.classroom.ClassroomHttpException
 import com.aragao.vab.data.classroom.ClassroomStorage
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
-import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import java.io.IOException
 import java.util.UUID
@@ -37,6 +40,7 @@ internal data class ClassroomUiState(
     val ready: Boolean = false,
     val syncing: Boolean = false,
     val resolution: PendingIntent? = null,
+    val chooseAccountIntent: Intent? = null,
     val error: String? = null,
     val suggestingFor: String? = null,
     val review: ClassroomTodoReview? = null,
@@ -58,12 +62,22 @@ class ClassroomViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val mutableUi = MutableStateFlow(ClassroomUiState())
     internal val ui = mutableUi.asStateFlow()
+    private var pendingAccountEmail: String? = null
 
     init {
         viewModelScope.launch {
+            val migrationPrefs = app.getSharedPreferences("vab_classroom_board_sync", android.content.Context.MODE_PRIVATE)
             repository.data.catch {
                 update { copy(error = "Não foi possível ler os dados locais do Classroom.") }
             }.collect { storage ->
+                val feed = storage.feed
+                if (feed != null && !migrationPrefs.getBoolean("migrated_v1", false)) {
+                    migrationPrefs.edit().putBoolean("migrated_v1", true).apply()
+                    app.boardRepository.importClassroomFeed(
+                        feed = feed,
+                        workMap = storage.accounts[feed.account.id].orEmpty()
+                    )
+                }
                 update {
                     if (this.storage.feed?.account?.id == storage.feed?.account?.id) {
                         copy(storage = storage, ready = true)
@@ -78,17 +92,46 @@ class ClassroomViewModel(application: Application) : AndroidViewModel(applicatio
     fun authorize(chooseAccount: Boolean) {
         val current = ui.value
         if (!current.ready || current.syncing) return
-        update { copy(syncing = true, error = null) }
+        val savedEmail = current.storage.feed?.account?.email?.takeIf { it.contains("@") }
+        if (chooseAccount || savedEmail == null) {
+            val pickerIntent = AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            update { copy(syncing = true, error = null, chooseAccountIntent = pickerIntent) }
+            return
+        }
+        authorizeWithEmail(savedEmail)
+    }
+
+    fun consumeAccountPicker() {
+        update { copy(chooseAccountIntent = null) }
+    }
+
+    fun accountPickedResult(data: Intent?) {
+        val email = data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.takeIf { it.isNotBlank() }
+        if (email == null) {
+            update { copy(syncing = false, chooseAccountIntent = null) }
+            return
+        }
+        authorizeWithEmail(email)
+    }
+
+    private fun authorizeWithEmail(email: String) {
+        pendingAccountEmail = email
+        update { copy(syncing = true, error = null, chooseAccountIntent = null) }
         viewModelScope.launch {
             try {
-                val request = AuthorizationRequest.builder().setRequestedScopes(scopes)
-                val email = current.storage.feed?.account?.email
-                if (chooseAccount || email == null) {
-                    request.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
-                } else {
-                    request.setAccount(Account(email, "com.google"))
-                }
-                handleAuthorization(authorization.authorize(request.build()).await())
+                val request = AuthorizationRequest.builder()
+                    .setRequestedScopes(scopes)
+                    .setAccount(Account(email, "com.google"))
+                    .build()
+                handleAuthorization(authorization.authorize(request).await())
             } catch (error: Exception) {
                 authorizationFailed(error)
             }
@@ -144,6 +187,19 @@ class ClassroomViewModel(application: Application) : AndroidViewModel(applicatio
         update { copy(syncing = false, resolution = null, error = message) }
     }
 
+    private suspend fun clearCachedTokenSafely(token: String?) {
+        if (token.isNullOrBlank()) return
+        try {
+            withContext(Dispatchers.IO) {
+                GoogleAuthUtil.clearToken(app, token)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Ignora falha ao limpar cache local do Play Services.
+        }
+    }
+
     private suspend fun handleAuthorization(result: AuthorizationResult) {
         if (result.hasResolution()) {
             val pending = checkNotNull(result.pendingIntent)
@@ -151,23 +207,25 @@ class ClassroomViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val token = result.accessToken
-        if (token.isNullOrBlank() || !result.grantedScopes.containsAll(scopes.map(Scope::getScopeUri))) {
+        if (token.isNullOrBlank()) {
             update { copy(syncing = false, error = "Autorize as permissões solicitadas para ler suas atividades.") }
             return
         }
 
         try {
-            repository.saveFeed(api.loadFeed(token))
+            val fallbackEmail = pendingAccountEmail ?: ui.value.storage.feed?.account?.email
+            val loadedFeed = api.loadFeed(token, fallbackEmail)
+            repository.saveFeed(loadedFeed)
+            val accountWork = ui.value.storage.accounts[loadedFeed.account.id].orEmpty()
+            app.boardRepository.importClassroomFeed(loadedFeed, accountWork)
+            app.getSharedPreferences("vab_classroom_board_sync", android.content.Context.MODE_PRIVATE)
+                .edit().putBoolean("migrated_v1", true).apply()
+            app.notificationCenter.scheduleNextAlarmAsync()
+            app.classroomAutoSyncManager.scheduleNextAlarmAsync()
             update { copy(syncing = false) }
         } catch (error: ClassroomHttpException) {
-            if (error.status == 401) {
-                try {
-                    authorization.clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // A falha original informa que é necessário reconectar.
-                }
+            if (error.status == 401 || error.status == 403) {
+                clearCachedTokenSafely(token)
             }
             throw error
         }
@@ -212,6 +270,12 @@ class ClassroomViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun removeTodo(key: String, id: String) =
         changeWork(key) { copy(todos = todos.filterNot { it.id == id }) }
+
+    fun setPriority(key: String, priority: String) =
+        changeWork(key) { copy(priority = priority) }
+
+    fun toggleAssignmentDone(key: String) =
+        changeWork(key) { copy(doneLocally = !doneLocally) }
 
     private fun addTodos(key: String, texts: List<String>) = changeWork(key) {
         val existing = todos.mapTo(mutableSetOf()) { ClassroomTodoPrompt.key(it.text) }

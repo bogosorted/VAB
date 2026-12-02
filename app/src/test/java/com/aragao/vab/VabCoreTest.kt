@@ -1,11 +1,14 @@
 package com.aragao.vab
 
+import com.aragao.vab.core.ai.BuddyNotePrompt
 import com.aragao.vab.core.ai.GbnfGrammarBuilder
 import com.aragao.vab.core.ai.InferenceCancelledException
 import com.aragao.vab.core.ai.ModelManager
 import com.aragao.vab.core.ai.PromptBuilder
+import com.aragao.vab.core.ai.SpeechTranscriptAccumulator
 import com.aragao.vab.core.ai.TaskDecision
 import com.aragao.vab.core.ai.TaskInferenceInput
+import com.aragao.vab.core.ai.VoiceDraftPolicy
 import com.aragao.vab.core.ai.WordAccuracyEvaluator
 import com.aragao.vab.core.buddy.BuddyGenerator
 import com.aragao.vab.core.buddy.BuddyVisualState
@@ -1082,9 +1085,9 @@ class VabCoreTest {
         assertTrue("Fundo escuro deve ter luminância bem baixa", bg.red < 0.08f && bg.green < 0.08f && bg.blue < 0.10f)
         assertTrue("Fundo não deve ter tom esverdeado", bg.blue >= bg.green)
 
-        assertEquals(0xFF174550.toInt(), MonoBuddyEngine.COLOR_DEEP_CYAN)
-        assertEquals(0xFFE07A4B.toInt(), MonoBuddyEngine.COLOR_CLAY_ORANGE)
-        assertEquals(DarkPetrolColors.clayOrange, androidx.compose.ui.graphics.Color(0xFFE07A4B))
+        assertEquals(0xFF1C1E26.toInt(), MonoBuddyEngine.COLOR_DEEP_CYAN)
+        assertEquals(0xFFF08A4B.toInt(), MonoBuddyEngine.COLOR_CLAY_ORANGE)
+        assertEquals(DarkPetrolColors.clayOrange, androidx.compose.ui.graphics.Color(0xFFF08A4B))
 
         // Cada uma das 6 geometrias SDF do Buddy possui segmento laranja de assinatura com pontos distintos
         MonoShapeMode.entries.forEach { mode ->
@@ -1110,7 +1113,7 @@ class VabCoreTest {
 
     @Test
     fun `SPEC-20 pipeline qwen3 duas fases separa thinking livre e json gbnf e acompanha streaming`() {
-        assertEquals("qwen2.5-0.5b-instruct-q4_k_m.gguf", ModelManager.DEFAULT_QWEN_FILENAME)
+        assertEquals("Qwen3-1.7B-Q4_K_M.gguf", ModelManager.DEFAULT_QWEN_FILENAME)
 
         val gbnf = GbnfGrammarBuilder.build(listOf("Geral"), emptyList())
         assertTrue(gbnf.contains("""ws ::= | " """"))
@@ -1308,9 +1311,9 @@ class VabCoreTest {
         assertFalse(cleanExame.notes.contains("faculdade"))
         assertFalse(cleanExame.notes.contains("08:00"))
         assertFalse(cleanExame.notes.startsWith("Fazer exame médico"))
-        assertTrue(cleanExame.notes.contains("Fico pensando") && cleanExame.notes.contains("exame"))
+        assertEquals("", cleanExame.notes)
 
-        // Nota seca repetindo só o título é enriquecida com personalidade de Buddy
+        // Nota seca repetindo só o título é limpa (fica vazia até o job ocioso do Buddy gerar personalidade)
         val dryDecision = DecisionPayload(
             reasoning = "Consulta amanhã.",
             status = "VALIDO",
@@ -1335,7 +1338,7 @@ class VabCoreTest {
             today = LocalDate.of(2026, 11, 21)
         )
         val enrichedNote = dryOutcome.updatedBoard.sections.single().tickets.single().notes
-        assertTrue(enrichedNote.contains("dorme cedo"))
+        assertEquals("", enrichedNote)
 
         // Bloqueia frase vazada dos exemplos ("comida"/"escuro") quando o usuário falou sobre Kindle/Exames
         val leakedExampleDecision = DecisionPayload(
@@ -1363,7 +1366,7 @@ class VabCoreTest {
         )
         val kindleNote = kindleOutcome.updatedBoard.sections.single().tickets.single().notes
         assertFalse(kindleNote.contains("escuro"))
-        assertTrue(kindleNote.contains("leitura") || kindleNote.contains("Kindle"))
+        assertEquals("", kindleNote)
     }
 
     data class EvalCaseSpec(
@@ -1908,5 +1911,922 @@ class VabCoreTest {
             java.io.File(batchDir, "summary_mindchange_10.txt").writeText(reportLines.joinToString("\n"))
             assertEquals("Falha nos 10 casos de mudança de ideia:\n" + reportLines.joinToString("\n"), 10, passed)
         }
+    }
+
+    @Test
+    fun `SPEC-33 deterministic schedule grounding offloads calendar math and keeps audit operations aligned with saved board`() {
+        val today = LocalDate.of(2026, 11, 21) // Sábado
+        val now = LocalTime.of(23, 0)
+        val sections = listOf(SectionRuleConfig("Geral", "Rotina pessoal"))
+        val emptyBoard = MarkdownBoard(sections = listOf(BoardSection("Geral")))
+        val input = "comprar GTA 6 às 15 horas no domingo"
+
+        val prepared = TaskInferenceInput.prepare(input, emptyBoard, sections, "", emptyList(), emptyList(), today, now)
+        assertTrue("Prompt deve passar a data já calculada (2026-11-22)", prepared.user.contains("2026-11-22"))
+        assertTrue("Prompt deve passar a hora já normalizada (15:00)", prepared.user.contains("15:00"))
+        assertFalse("Prompt não deve expor a hora atual 23:00 que induz alucinação", prepared.system.contains("hora=23:00"))
+
+        val hallucinatedModel = DecisionPayload(
+            reasoning = "Nova tarefa",
+            status = "VALIDO",
+            operations = listOf(
+                TicketOperation(
+                    op = "create",
+                    section = "Geral",
+                    priority = "P1",
+                    title = "Comprar GTA 6",
+                    deadline = "2026-11-28",
+                    time = "23:00",
+                    reminder_hours = 0
+                )
+            )
+        )
+        val plan = TaskInferenceInput.resolveDecision(input, emptyBoard, sections, today, hallucinatedModel)
+        val outcome = TaskInferenceInput.applyDecision(emptyBoard, plan, sections, input, today, now)
+
+        val saved = outcome.updatedBoard.sections.single().tickets.single()
+        assertEquals("2026-11-22", saved.deadline)
+        assertEquals("15:00", saved.time)
+        assertEquals(30, saved.reminderHours)
+
+        val auditOp = outcome.appliedOperations.single()
+        assertEquals("create", auditOp.op)
+        assertEquals("2026-11-22", auditOp.deadline)
+        assertEquals("15:00", auditOp.time)
+        assertEquals(30, auditOp.reminder_hours)
+        assertEquals(saved.title, auditOp.title)
+    }
+
+    @Test
+    fun `SPEC-34 safety confirmation gate prevents silent accidental completion or edit of unrelated tasks`() {
+        val today = LocalDate.of(2026, 11, 21)
+        val now = LocalTime.of(23, 54)
+        val sections = listOf(SectionRuleConfig("Geral", "Rotina pessoal"))
+        val miojo = Ticket("t_miojo", "Comer miojo", deadline = "2026-11-22", time = "20:00")
+        val board = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(miojo))))
+        val history = listOf(
+            "Criado \"Comer miojo\" (t_miojo)\neu quero que você anote exame de próstata 17 horas não esquece vou comer miojo às 8 horas da noite"
+        )
+
+        val input = "amanhã às 15 horas eu vou comer pão"
+        val prepared = TaskInferenceInput.prepare(input, board, sections, "", emptyList(), history, today, now)
+        assertFalse("Não deve vazar t_miojo para nova tarefa", prepared.user.contains("t_miojo"))
+        assertFalse("Não deve vazar áudio antigo de próstata", prepared.user.contains("próstata"))
+        assertFalse("Gramática não deve liberar complete-op", prepared.grammar.contains("complete-op"))
+
+        val hallucinatedComplete = DecisionPayload(
+            reasoning = "Concluir miojo",
+            status = "VALIDO",
+            operations = listOf(TicketOperation(op = "complete", target_id = "t_miojo"))
+        )
+        val plan = TaskInferenceInput.resolveDecision(input, board, sections, today, hallucinatedComplete, history)
+        assertTrue(plan.payload.isValidDecision)
+        assertEquals("create", plan.payload.operations.single().op)
+        val outcome = TaskInferenceInput.applyDecision(board, plan, sections, input, today, now)
+        val tickets = outcome.updatedBoard.sections.single().tickets
+        assertEquals(2, tickets.size)
+        assertFalse("Tarefa antiga miojo não pode ser concluída por acidente", tickets.first { it.id == "t_miojo" }.completed)
+        assertTrue(tickets.any { it.title.contains("pão", ignoreCase = true) && it.time == "15:00" })
+
+        val ambiguousBoard = MarkdownBoard(
+            sections = listOf(
+                BoardSection(
+                    "Geral",
+                    listOf(
+                        Ticket("t_r1", "Relatório de Física"),
+                        Ticket("t_r2", "Relatório de Química")
+                    )
+                )
+            )
+        )
+        val ambiguousComplete = TaskInferenceInput.resolveDecision(
+            "Já terminei o relatório",
+            ambiguousBoard,
+            sections,
+            today,
+            DecisionPayload(operations = listOf(TicketOperation(op = "complete", target_id = "t_r1")))
+        )
+        assertEquals(2, ambiguousComplete.reviews.single().candidates.size)
+
+        val vagueComplete = TaskInferenceInput.resolveDecision(
+            "Já terminei a tarefa",
+            ambiguousBoard,
+            sections,
+            today,
+            DecisionPayload(operations = listOf(TicketOperation(op = "complete", target_id = "t_r1")))
+        )
+        assertFalse(vagueComplete.payload.isValidDecision)
+        assertTrue(vagueComplete.payload.operations.isEmpty())
+    }
+
+    @Test
+    fun `SPEC-35 voice draft policy cleans Android ASR glitches and manages preview edit send cancel flow`() {
+        assertNull(VoiceDraftPolicy.createDraft("   "))
+
+        val fixedIrPara = VoiceDraftPolicy.cleanAsrTranscript(
+            "Falou então amanhã às 7 horas não na realidade às 12:00 e para o médico"
+        )
+        assertTrue("Deve corrigir '12:00 e para o médico' para 'ir para o médico' (atual=$fixedIrPara)",
+            fixedIrPara.contains("ir para o médico", ignoreCase = true))
+
+        val collapsedDupTime = VoiceDraftPolicy.cleanAsrTranscript(
+            "amanhã eu tenho que ir no médico às 15 horas às 15:00 não 16"
+        )
+        assertFalse("Não deve manter horário duplicado '15 horas às 15:00' (atual=$collapsedDupTime)",
+            collapsedDupTime.contains("15 horas às 15:00", ignoreCase = true))
+
+        val draft = checkNotNull(VoiceDraftPolicy.createDraft("  para GTA 6 às 15 horas no domingo  "))
+        assertEquals("para GTA 6 às 15 horas no domingo", draft.text)
+        assertEquals(3, draft.autoSendSeconds)
+    }
+
+    @Test
+    fun `SPEC-36 real-speech regression suite locks in all live VM user cases for 0_5B reliability`() {
+        val sections = listOf(
+            SectionRuleConfig("Geral", "Rotina pessoal"),
+            SectionRuleConfig("Faculdade", "Provas e trabalhos")
+        )
+        val saturday = LocalDate.of(2026, 11, 21)
+        val lateNight = LocalTime.of(23, 0)
+        val emptyBoard = MarkdownBoard(sections = sections.map { BoardSection(it.name) })
+
+        // Caso 1: Miojo às 8h da noite + cauda "anote isso ao invés" + alucinação 23:00 do 0.5B
+        val input1 = "eu quero que você me fale não eu quero que você anote que eu vou fazer exame de próstata é de 17 horas 17 Não esquece eu vou comer miojo às 8 horas da noite tá certo anote isso ao invés"
+        val model1 = DecisionPayload(
+            operations = listOf(
+                TicketOperation(op = "create", section = "Geral", priority = "P1", title = "comer miojo às 8 horas da noite", deadline = "2026-11-22", time = "23:00"),
+                TicketOperation(op = "create", section = "Geral", priority = "P2", title = "anote isso ao invés", deadline = "2026-11-22", time = "23:00"),
+                TicketOperation(op = "create", section = "Geral", priority = "P3", title = "anote isso ao invés", deadline = "2026-11-22", time = "23:00")
+            )
+        )
+        val plan1 = TaskInferenceInput.resolveDecision(input1, emptyBoard, sections, saturday, model1)
+        val out1 = TaskInferenceInput.applyDecision(emptyBoard, plan1, sections, input1, saturday, lateNight)
+        val t1 = out1.updatedBoard.openTicketsWithSection().single().second
+        assertTrue(t1.title.contains("miojo", ignoreCase = true))
+        assertFalse(t1.title.contains("anote", ignoreCase = true))
+        assertEquals("2026-11-22", t1.deadline)
+        assertEquals("20:00", t1.time)
+
+        // Caso 2: "Falou então amanhã às 7 horas não na realidade às 12:00 e para o médico" -> 1 só cláusula, 12:00
+        val input2 = VoiceDraftPolicy.cleanAsrTranscript("Falou então amanhã às 7 horas não na realidade às 12:00 e para o médico")
+        val prep2 = TaskInferenceInput.prepare(input2, emptyBoard, sections, "", emptyList(), emptyList(), saturday, LocalTime.of(10, 0))
+        assertFalse("Frase de 1 tarefa deve travar op-list para 1 operação", prep2.grammar.contains("){0,"))
+        val plan2 = TaskInferenceInput.resolveDecision(
+            input2, emptyBoard, sections, saturday,
+            DecisionPayload(operations = listOf(TicketOperation(op = "create", section = "Geral", priority = "P2", title = "Ir para o médico", deadline = "2026-11-22", time = "12:00")))
+        )
+        val t2 = TaskInferenceInput.applyDecision(emptyBoard, plan2, sections, input2, saturday, LocalTime.of(10, 0))
+            .updatedBoard.openTicketsWithSection().single().second
+        assertEquals("2026-11-22", t2.deadline)
+        assertEquals("12:00", t2.time)
+        assertTrue(t2.title.contains("médico", ignoreCase = true))
+
+        // Caso 3: "amanhã eu tenho que ir no médico às 15 horas às 15:00 não 16" -> 16:00 no dia seguinte
+        val sunday = LocalDate.of(2026, 11, 22)
+        val input3 = VoiceDraftPolicy.cleanAsrTranscript("amanhã eu tenho que ir no médico às 15 horas às 15:00 não 16")
+        val prep3 = TaskInferenceInput.prepare(input3, emptyBoard, sections, "", emptyList(), emptyList(), sunday, LocalTime.of(0, 13))
+        assertTrue("Deve corrigir 'não 16' para 16:00 antes da IA (user=${prep3.user})", prep3.user.contains("16:00"))
+        val plan3 = TaskInferenceInput.resolveDecision(
+            input3, emptyBoard, sections, sunday,
+            DecisionPayload(operations = listOf(TicketOperation(op = "create", section = "Geral", priority = "P2", title = "Ir ao médico", deadline = "2026-11-23", time = "15:00")))
+        )
+        val t3 = TaskInferenceInput.applyDecision(emptyBoard, plan3, sections, input3, sunday, LocalTime.of(0, 13))
+            .updatedBoard.openTicketsWithSection().single().second
+        assertEquals("2026-11-23", t3.deadline)
+        assertEquals("16:00", t3.time)
+
+        // Caso 4: "para GTA 6 às 15 horas no domingo" com "Comprar GTA V" já no quadro -> não vaza GTA V
+        val gtaBoard = MarkdownBoard(sections = listOf(BoardSection("Geral", listOf(Ticket("t_gtav", "Comprar GTA V", deadline = "2026-11-28", time = "09:00")))))
+        val input4 = "para GTA 6 às 15 horas no domingo"
+        val prep4 = TaskInferenceInput.prepare(input4, gtaBoard, sections, "", emptyList(), emptyList(), saturday, LocalTime.of(10, 0))
+        assertFalse("GTA 6 não deve puxar GTA V para o prompt", prep4.user.contains("GTA V"))
+        assertTrue("Domingo deve ser resolvido para 2026-11-22", prep4.user.contains("2026-11-22"))
+
+        // Caso 5: 2 tarefas em uma frase só com correção na primeira -> libera múltiplas ops e salva as 2
+        val input5 = "ir no médico amanhã às 15h não 16h e pagar a luz na terça às 10h"
+        val prep5 = TaskInferenceInput.prepare(input5, emptyBoard, sections, "", emptyList(), emptyList(), saturday, LocalTime.of(10, 0))
+        assertTrue("Frase com 2 tarefas deve liberar múltiplas operações na gramática", prep5.grammar.contains("){0,"))
+        val model5 = DecisionPayload(
+            operations = listOf(
+                TicketOperation(op = "create", section = "Geral", priority = "P2", title = "Ir no médico", deadline = "2026-11-22", time = "16:00"),
+                TicketOperation(op = "create", section = "Geral", priority = "P2", title = "Pagar a luz", deadline = "2026-11-24", time = "10:00")
+            )
+        )
+        val plan5 = TaskInferenceInput.resolveDecision(input5, emptyBoard, sections, saturday, model5)
+        val tickets5 = TaskInferenceInput.applyDecision(emptyBoard, plan5, sections, input5, saturday, LocalTime.of(10, 0))
+            .updatedBoard.openTicketsWithSection().map { it.second }
+        assertEquals(2, tickets5.size)
+        val medico = tickets5.first { it.title.contains("médico", ignoreCase = true) }
+        val luz = tickets5.first { it.title.contains("luz", ignoreCase = true) }
+        assertEquals("2026-11-22", medico.deadline)
+        assertEquals("16:00", medico.time)
+        assertEquals("2026-11-24", luz.deadline)
+        assertEquals("10:00", luz.time)
+    }
+
+    @Test
+    fun `SPEC-37 live Qwen2_5 1_5B stress test across 30 schedules questions contradictions and edits`() {
+        val runnerBin = java.io.File("/tmp/vab_gpu_test/build/vab_runner")
+        val modelFile = java.io.File("/tmp/vab_gpu_test/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        if (!runnerBin.canExecute() || !modelFile.exists()) return
+
+        val today = LocalDate.of(2026, 11, 21) // Sábado
+        val now = LocalTime.of(14, 0)
+        val sections = listOf(
+            SectionRuleConfig("Geral", "Rotina pessoal, compras, saúde, contas e casa"),
+            SectionRuleConfig("Faculdade", "Aulas, provas, trabalhos, listas, entregas da faculdade")
+        )
+        val baseBoard = MarkdownBoard(
+            sections = listOf(
+                BoardSection(
+                    "Geral",
+                    listOf(
+                        Ticket("t_gtav", "Comprar GTA V", deadline = "2026-11-28", time = "09:00"),
+                        Ticket("t_dent", "Consulta no dentista", deadline = "2026-11-24", time = "10:00"),
+                        Ticket("t_miojo", "Comer miojo", deadline = "2026-11-22", time = "20:00")
+                    )
+                ),
+                BoardSection(
+                    "Faculdade",
+                    listOf(
+                        Ticket("t_calc", "Estudar Cálculo", deadline = "2026-11-25", time = "19:00")
+                    )
+                )
+            )
+        )
+
+        data class StressCase(
+            val id: Int,
+            val category: String,
+            val phrase: String,
+            val usePopulatedBoard: Boolean = false,
+            val check: (DecisionPayload, MarkdownBoard, List<Pair<String, Ticket>>) -> Pair<Boolean, String>
+        )
+
+        fun singleTaskCase(
+            id: Int,
+            category: String,
+            phrase: String,
+            expectedSec: String?,
+            expectedDate: String?,
+            expectedTime: String?,
+            mustContain: String,
+            mustNotContain: String? = null,
+            usePopulatedBoard: Boolean = false
+        ): StressCase = StressCase(id, category, phrase, usePopulatedBoard) { dec, boardOut, newTickets ->
+            val t = newTickets.singleOrNull()
+            val sec = t?.first
+            val ticket = t?.second
+            val titleL = ticket?.title?.lowercase().orEmpty()
+            val ok = dec.isValidDecision &&
+                ticket != null &&
+                (expectedSec == null || sec == expectedSec) &&
+                ticket.deadline == expectedDate &&
+                ticket.time == expectedTime &&
+                titleL.contains(mustContain.lowercase()) &&
+                (mustNotContain == null || !titleL.contains(mustNotContain.lowercase()))
+            val info = "status=${dec.status} sec=$sec title=\"${ticket?.title}\" date=${ticket?.deadline} time=${ticket?.time} count=${newTickets.size}"
+            ok to info
+        }
+
+        fun invalidCase(id: Int, category: String, phrase: String): StressCase =
+            StressCase(id, category, phrase, false) { dec, _, newTickets ->
+                val ok = !dec.isValidDecision && newTickets.isEmpty()
+                ok to "status=${dec.status} count=${newTickets.size} reason=\"${dec.invalid_reason}\""
+            }
+
+        val cases = listOf(
+            // A) Perguntas puras / conversa / ruído (NÃO devem criar tarefas)
+            invalidCase(1, "PERGUNTA", "ei buddy que horas são agora?"),
+            invalidCase(2, "PERGUNTA", "você sabe qual é a capital da França?"),
+            invalidCase(3, "PERGUNTA", "como faz pra cozinhar arroz soltinho?"),
+            invalidCase(4, "RUIDO", "alô alô testando o microfone um dois três"),
+            invalidCase(5, "RUIDO", "opa desculpa apertei o botão sem querer"),
+
+            // B) Horários variados (12h/24h, da noite, da tarde, meia, sem data, dia da semana)
+            singleTaskCase(6, "HORARIO", "amanhã às 15 horas eu vou comer pão", "Geral", "2026-11-22", "15:00", "pão", "miojo", usePopulatedBoard = true),
+            singleTaskCase(7, "HORARIO", "comprar GTA 6 às 15 horas no domingo", "Geral", "2026-11-22", "15:00", "gta 6", "gta v", usePopulatedBoard = true),
+            singleTaskCase(8, "HORARIO", "hoje às 8 horas da noite pagar a internet", "Geral", "2026-11-21", "20:00", "internet"),
+            singleTaskCase(9, "HORARIO", "segunda às 7 e meia da manhã ir pra academia", "Geral", "2026-11-23", "07:30", "academia"),
+            singleTaskCase(10, "HORARIO", "quarta às 3 e meia da tarde consulta no oftalmo", "Geral", "2026-11-25", "15:30", "oftalmo"),
+            singleTaskCase(11, "HORARIO", "meio-dia e meia almoçar com minha mãe amanhã", "Geral", "2026-11-22", "12:30", "almoç"),
+            singleTaskCase(12, "HORARIO", "às 9 horas da manhã levar o carro na oficina", "Geral", "2026-11-22", "09:00", "oficina"),
+            singleTaskCase(13, "HORARIO", "sexta às 23:59 entregar trabalho de Redes na faculdade", "Faculdade", "2026-11-27", "23:59", "redes"),
+            singleTaskCase(14, "HORARIO", "comprar pilha pro controle", "Geral", null, null, "pilha"),
+            singleTaskCase(15, "HORARIO", "na quinta-feira apresentar seminário de Física na faculdade", "Faculdade", "2026-11-26", null, "física"),
+
+            // C) Contradições e mudanças de ideia no meio da fala
+            singleTaskCase(16, "CONTRADICAO", "amanhã eu tenho que ir no médico às 15 horas às 15:00 não 16", "Geral", "2026-11-22", "16:00", "médico", "15"),
+            singleTaskCase(17, "CONTRADICAO", "Falou então amanhã às 7 horas não na realidade às 12:00 e para o médico", "Geral", "2026-11-22", "12:00", "médico", "7"),
+            singleTaskCase(18, "CONTRADICAO", "eu quero que você anote exame de próstata 17 horas não esquece vou comer miojo às 8 horas da noite tá certo anote isso ao invés", "Geral", "2026-11-21", "20:00", "miojo", "próstata"),
+            singleTaskCase(19, "CONTRADICAO", "me lembra de pagar a luz terça às 10h, na real não, quinta às 14h", "Geral", "2026-11-26", "14:00", "luz", "terça"),
+            singleTaskCase(20, "CONTRADICAO", "estudar Biologia hoje às 18h, mudei de ideia, amanhã às 19h estudar Algoritmos na faculdade", "Faculdade", "2026-11-22", "19:00", "algoritmos", "biologia"),
+            singleTaskCase(21, "CONTRADICAO", "vou comprar arroz hoje, esquece o que eu disse, amanhã às 11h comprar ração pro cachorro", "Geral", "2026-11-22", "11:00", "ração", "arroz"),
+            singleTaskCase(22, "CONTRADICAO", "marcar futebol sábado às 17h, pera não, domingo às 16h jogar vôlei", "Geral", "2026-11-22", "16:00", "vôlei", "futebol"),
+            singleTaskCase(23, "CONTRADICAO", "prova de Química amanhã às 8 PM, não, não, às 9 PM na faculdade", "Faculdade", "2026-11-22", "21:00", "química", "20"),
+            singleTaskCase(24, "CONTRADICAO", "anota aí que eu vou cortar cabelo segunda às 10h, opa não, às 15h30", "Geral", "2026-11-23", "15:30", "cabelo", "10"),
+            singleTaskCase(25, "CONTRADICAO", "ir no banco amanhã às 9h, cancela tudo não anota nada", "Geral", null, null, "", null).let {
+                invalidCase(25, "CONTRADICAO", "ir no banco amanhã às 9h, cancela tudo não anota nada")
+            },
+
+            // D) Múltiplas tarefas em uma frase
+            StressCase(26, "MULTI", "ir no médico amanhã às 15h não 16h e pagar a luz na terça às 10h", false) { dec, _, newTickets ->
+                val med = newTickets.firstOrNull { it.second.title.contains("médico", ignoreCase = true) }?.second
+                val luz = newTickets.firstOrNull { it.second.title.contains("luz", ignoreCase = true) }?.second
+                val ok = dec.isValidDecision && newTickets.size == 2 &&
+                    med?.deadline == "2026-11-22" && med.time == "16:00" &&
+                    luz?.deadline == "2026-11-24" && luz.time == "10:00"
+                ok to "count=${newTickets.size} med=${med?.deadline} ${med?.time} luz=${luz?.deadline} ${luz?.time}"
+            },
+            StressCase(27, "MULTI", "comprar café amanhã às 8h e entregar lista de Cálculo quarta às 18h na faculdade", false) { dec, _, newTickets ->
+                val cafe = newTickets.firstOrNull { it.second.title.contains("café", ignoreCase = true) }?.second
+                val calc = newTickets.firstOrNull { it.second.title.contains("cálculo", ignoreCase = true) }
+                val ok = dec.isValidDecision && newTickets.size == 2 &&
+                    cafe?.deadline == "2026-11-22" && cafe.time == "08:00" &&
+                    calc?.first == "Faculdade" && calc.second.deadline == "2026-11-25" && calc.second.time == "18:00"
+                ok to "count=${newTickets.size} cafe=${cafe?.deadline} ${cafe?.time} calc=${calc?.first} ${calc?.second?.deadline} ${calc?.second?.time}"
+            },
+
+            // E) Edição / Conclusão de tarefas existentes
+            StressCase(28, "EDICAO", "remarcar a consulta no dentista para sexta às 16h", true) { dec, boardOut, _ ->
+                val dent = boardOut.openTicketsWithSection().firstOrNull { it.second.id == "t_dent" }?.second
+                val ok = dec.isValidDecision && dent?.deadline == "2026-11-27" && dent.time == "16:00"
+                ok to "dent=${dent?.deadline} ${dent?.time}"
+            },
+            StressCase(29, "EDICAO", "já terminei de estudar Cálculo", true) { dec, boardOut, _ ->
+                val calc = boardOut.sections.flatMap { it.tickets }.firstOrNull { it.id == "t_calc" }
+                val ok = dec.isValidDecision && calc?.completed == true
+                ok to "calc_completed=${calc?.completed}"
+            },
+            StressCase(30, "EDICAO", "joga a consulta no dentista pra quinta às 11h", true) { dec, boardOut, _ ->
+                val dent = boardOut.openTicketsWithSection().firstOrNull { it.second.id == "t_dent" }?.second
+                val ok = dec.isValidDecision && dent?.deadline == "2026-11-26" && dent.time == "11:00"
+                ok to "dent=${dent?.deadline} ${dent?.time}"
+            }
+        )
+
+        val batchDir = java.io.File("/tmp/vab_gpu_test/batch_30_1_5b")
+        batchDir.mkdirs()
+        val emptyBoard = MarkdownBoard(sections = sections.map { BoardSection(it.name) })
+        cases.forEachIndexed { idx, c ->
+            val boardIn = if (c.usePopulatedBoard) baseBoard else emptyBoard
+            val prep = TaskInferenceInput.prepare(c.phrase, boardIn, sections, "", emptyList(), emptyList(), today, now)
+            java.io.File(batchDir, "case_${idx}_sys.txt").writeText(prep.system)
+            java.io.File(batchDir, "case_${idx}_usr.txt").writeText(prep.user)
+            java.io.File(batchDir, "case_${idx}_gbnf.txt").writeText(prep.grammar)
+        }
+
+        // Roda 2 workers paralelos usando os 12 threads do Ryzen 5 5600 (AVX2+FMA)
+        val procs = listOf(0 to 15, 15 to 30).map { (s, e) ->
+            val logFile = java.io.File(batchDir, "worker_${s}_${e}.log")
+            ProcessBuilder(
+                runnerBin.absolutePath,
+                modelFile.absolutePath,
+                batchDir.absolutePath,
+                s.toString(),
+                e.toString(),
+                "6"
+            ).redirectErrorStream(true).redirectOutput(logFile).start()
+        }
+        procs.forEach { assertEquals(0, it.waitFor()) }
+
+        val jsonParser = Json { ignoreUnknownKeys = true }
+        val report = mutableListOf<String>()
+        var passed = 0
+        cases.forEachIndexed { idx, c ->
+            val boardIn = if (c.usePopulatedBoard) baseBoard else emptyBoard
+            val baseIds = boardIn.sections.flatMap { it.tickets }.map { it.id }.toSet()
+            val rawOut = java.io.File(batchDir, "case_${idx}_out.txt").readText()
+            val (_, cleanJson) = BoardPatchEngine.splitThinkingAndJson(rawOut)
+            val decoded = runCatching { jsonParser.decodeFromString<DecisionPayload>(cleanJson) }
+                .getOrElse { DecisionPayload(status = "INVALIDO", invalid_reason = "JSON parse err: ${it.message}") }
+            val plan = TaskInferenceInput.resolveDecision(c.phrase, boardIn, sections, today, decoded)
+            val outcome = if (plan.reviews.isEmpty() && plan.payload.isValidDecision) {
+                TaskInferenceInput.applyDecision(boardIn, plan, sections, c.phrase, today, now)
+            } else {
+                com.aragao.vab.core.markdown.PatchOutcome(boardIn, emptyList())
+            }
+            val newTickets = outcome.updatedBoard.openTicketsWithSection().filter { it.second.id !in baseIds }
+            val (ok, info) = c.check(plan.payload, outcome.updatedBoard, newTickets)
+            if (ok) passed++
+            val line = "[#%02d %s %s] \"%s\" -> %s | raw=%s".format(
+                c.id, c.category, if (ok) "PASS" else "FAIL", c.phrase, info, cleanJson.take(140)
+            )
+            report.add(line)
+        }
+        java.io.File(batchDir, "report_30.txt").writeText(report.joinToString("\n"))
+        println("LIVE QWEN2.5-1.5B SCORE: $passed / ${cases.size}")
+        report.filter { it.contains(" FAIL]") }.forEach { println(it) }
+        assertEquals("Nem todos os 30 casos ao vivo no Qwen2.5-1.5B passaram ($passed/30):\n" +
+            report.filter { it.contains(" FAIL]") }.joinToString("\n"), cases.size, passed)
+    }
+
+    @Test
+    fun `SPEC-38 speech transcript accumulator preserves spoken text across silence pauses and engine resets`() {
+        val acc = SpeechTranscriptAccumulator()
+        assertEquals("amanhã às 15", acc.onPartial("amanhã às 15", nowMs = 1000L))
+        assertEquals("amanhã às 15 horas ir ao médico", acc.onPartial("amanhã às 15 horas ir ao médico", nowMs = 1400L))
+        // Pausa de silêncio: parcial vazio ou reset do SpeechRecognizer não pode apagar o que já foi falado
+        assertEquals("amanhã às 15 horas ir ao médico", acc.onPartial("", nowMs = 2000L))
+        assertEquals("amanhã às 15 horas ir ao médico e", acc.onPartial("e", nowMs = 3600L))
+        assertEquals("amanhã às 15 horas ir ao médico e pagar a luz", acc.onPartial("e pagar a luz", nowMs = 4000L))
+        // Flush em erro/pausa de silêncio preserva tudo
+        assertEquals("amanhã às 15 horas ir ao médico e pagar a luz", acc.flushPartialOnPause())
+        // Nova frase após silêncio acumula em vez de substituir
+        assertEquals("amanhã às 15 horas ir ao médico e pagar a luz na terça", acc.onFinalResult("na terça"))
+
+        // Regressão: primeira letra igual após pausa ("estudar redes amanhã" -> pausa -> "e" -> "e comprar pão") nunca pode apagar
+        val accSameLetter = SpeechTranscriptAccumulator()
+        accSameLetter.onPartial("estudar redes amanhã", nowMs = 1000L)
+        assertEquals("estudar redes amanhã e", accSameLetter.onPartial("e", nowMs = 2800L))
+        assertEquals("estudar redes amanhã e comprar pão", accSameLetter.onPartial("e comprar pão", nowMs = 3100L))
+        assertEquals("estudar redes amanhã e comprar pão", accSameLetter.onFinalResult("e comprar pão"))
+    }
+
+    @Test
+    fun `SPEC-39 idle buddy personality note job forms its own thought leaves default notes empty and generates unique creative lines`() {
+        assertTrue(BuddyNotePrompt.SYSTEM.contains("Buddy"))
+        assertTrue(BuddyNotePrompt.SYSTEM.contains("mood"))
+        assertTrue(BuddyNotePrompt.SYSTEM.contains("thought"))
+        assertTrue(BuddyNotePrompt.SYSTEM.contains("simples"))
+
+        // Reconhece kaomojis Unicode como (ᵔᴥᵔ) e nunca duplica a carinha
+        assertTrue(BuddyNotePrompt.containsKaomoji("Tudo pronto! (ᵔᴥᵔ)"))
+        assertFalse(BuddyNotePrompt.containsKaomoji("Reunião (segunda-feira)"))
+
+        // Tarefa comum sem detalhes ditados nasce com descrição vazia (só ganha nota quando o job do Buddy rodar)
+        val defaultNote = BoardPatchEngine.sanitizeAndAnchorNotes(
+            rawNotes = "",
+            cleanTitle = "Comprar GTA 6",
+            rawUserInput = "comprar GTA 6 domingo às 15h",
+            time = "15:00",
+            deadline = "2026-11-22"
+        )
+        assertEquals("", defaultNote)
+
+        // Detecta notas vazias mas NUNCA sobrescreve notas reais ditadas pelo usuário
+        assertTrue(BuddyNotePrompt.isGenericFallbackNote(""))
+        assertFalse(BuddyNotePrompt.isGenericFallbackNote("Levar o PDF e o diagrama SQL na apresentação. ( •̀_•́ )"))
+
+        val ticket = Ticket("t_gta", "Comprar GTA 6", deadline = "2026-11-22", time = "15:00")
+        val parsed = BuddyNotePrompt.parseWithThought(
+            """{"mood":"animado","thought":"Jogo novo sempre anima o fim de semana.","note":"Garante o jogo e aproveita bem o descanso! 🎮 (ᵔᴥᵔ)"}""",
+            ticket
+        )
+        assertTrue(parsed != null && parsed.first.contains("anima") && !parsed.second.contains("🎮"))
+        // Exatamente 1 kaomoji (sem duplicar "(ᵔᴥᵔ) ( •̀_•́ )")
+        assertEquals(1, Regex("""\([^()]+\)""").findAll(parsed!!.second).count())
+        // Bloqueia horário inventado e piada forçada
+        assertNull(BuddyNotePrompt.parse("""{"mood":"atento","thought":"Ok","note":"Não esquece de jogar às 22:00 hoje!"}""", ticket))
+        assertNull(BuddyNotePrompt.parse("""{"mood":"animado","thought":"Ok","note":"Aqui vai uma piada: GTA 6 sem tempo."}""", ticket))
+
+        // Teste ao vivo no Qwen2.5-1.5B gerando pensamento próprio + comentários simples e diretos com 1 carinha só
+        val runnerBin = java.io.File("/tmp/vab_gpu_test/build/vab_runner")
+        val modelFile = java.io.File("/tmp/vab_gpu_test/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        if (runnerBin.canExecute() && modelFile.exists()) {
+            val batchDir = java.io.File("/tmp/vab_gpu_test/batch_buddy_simple_v9")
+            batchDir.mkdirs()
+            val samples = listOf(
+                "Geral" to Ticket("t_1", "Lembrar da compra do jogo GTA 6", deadline = "2026-11-23"),
+                "Geral" to Ticket("t_2", "Ir ao dentista", deadline = "2026-11-24", time = "10:00"),
+                "Faculdade" to Ticket("t_3", "Estudar Redes de Computadores", deadline = "2026-11-26", time = "19:00"),
+                "Geral" to Ticket("t_4", "Pagar a conta de luz", deadline = "2026-11-25")
+            )
+            samples.forEachIndexed { idx, (sec, t) ->
+                java.io.File(batchDir, "case_${idx}_sys.txt").writeText(BuddyNotePrompt.SYSTEM)
+                java.io.File(batchDir, "case_${idx}_usr.txt").writeText(BuddyNotePrompt.userPrompt(sec, t))
+                java.io.File(batchDir, "case_${idx}_gbnf.txt").writeText(BuddyNotePrompt.grammar)
+            }
+            val logFile = java.io.File(batchDir, "buddy_notes.log")
+            val proc = ProcessBuilder(
+                runnerBin.absolutePath, modelFile.absolutePath, batchDir.absolutePath, "0", samples.size.toString(), "6"
+            ).redirectErrorStream(true).redirectOutput(logFile).start()
+            assertEquals(0, proc.waitFor())
+
+            val notes = samples.mapIndexed { idx, (_, t) ->
+                val raw = java.io.File(batchDir, "case_${idx}_out.txt").readText()
+                val pair = BuddyNotePrompt.parseWithThought(raw, t)
+                println("[BUDDY SIMPLE #$idx] ${t.title} -> thought=\"${pair?.first}\" | note=\"${pair?.second}\"")
+                checkNotNull(pair) { "Nota inválida para ${t.title}: $raw" }
+                assertTrue("Buddy deve ter pensamento próprio em thought", pair.first.length >= 15)
+                assertEquals("Deve ter exatamente 1 carinha na nota: ${pair.second}", 1, Regex("""\([^()]+\)""").findAll(pair.second).count())
+                assertFalse("Sem piada forçada", pair.second.contains("piada", ignoreCase = true))
+                pair.second
+            }
+            assertEquals("As 4 notas geradas pelo Buddy devem ser únicas e variadas", 4, notes.toSet().size)
+        }
+    }
+
+    @Test
+    fun `SPEC-40 classroom reminders trigger at 24h 1h and exact due time while ignoring submitted or old overdue work`() {
+        val zone = ZoneId.of("America/Sao_Paulo")
+        val dueInstant = Instant.parse("2026-11-25T18:00:00Z")
+        val feed = ClassroomFeed(
+            account = ClassroomAccount("u1", "aluno@cesar.school"),
+            courses = listOf(com.aragao.vab.core.classroom.ClassroomCourse("c1", "Redes de Computadores")),
+            assignments = listOf(
+                ClassroomAssignment("c1", "a1", "Lista 3 TCP/IP", dueEpochSeconds = dueInstant.epochSecond),
+                ClassroomAssignment("c1", "a2", "Já entregue", dueEpochSeconds = dueInstant.epochSecond, submissionState = "TURNED_IN"),
+                ClassroomAssignment("c1", "a3", "Atrasada antiga", dueEpochSeconds = Instant.parse("2026-11-10T18:00:00Z").epochSecond)
+            ),
+            syncedAtMillis = 100L
+        )
+        val notified = mutableSetOf<String>()
+
+        // 1) 12h antes -> dispara aviso de 24h só para a1 (ignora a2 entregue e a3 antiga)
+        val t24 = ReminderScheduleEvaluator.evaluateDueClassroomReminders(
+            feed, dueInstant.minusSeconds(12 * 3600).toEpochMilli(), zone, notified
+        )
+        assertEquals(1, t24.size)
+        assertTrue(t24.single().title.contains("Lista 3 TCP/IP"))
+        assertTrue(t24.single().body.contains("Redes de Computadores"))
+        notified.add(t24.single().scheduleKey)
+
+        // Não repete o aviso de 24h
+        assertTrue(
+            ReminderScheduleEvaluator.evaluateDueClassroomReminders(
+                feed, dueInstant.minusSeconds(10 * 3600).toEpochMilli(), zone, notified
+            ).isEmpty()
+        )
+
+        // 2) 30 min antes -> dispara aviso de 1h
+        val t1h = ReminderScheduleEvaluator.evaluateDueClassroomReminders(
+            feed, dueInstant.minusSeconds(30 * 60).toEpochMilli(), zone, notified
+        )
+        assertEquals(1, t1h.size)
+        assertTrue(t1h.single().title.contains("1h"))
+        notified.add(t1h.single().scheduleKey)
+
+        // 3) No horário exato -> dispara aviso de prazo agora
+        val tNow = ReminderScheduleEvaluator.evaluateDueClassroomReminders(
+            feed, dueInstant.plusSeconds(60).toEpochMilli(), zone, notified
+        )
+        assertEquals(1, tNow.size)
+        assertTrue(tNow.single().isExactTime)
+    }
+
+    @Test
+    fun `SPEC-41 tickets sort chronologically by date and time and format compact dates for collapsed header`() {
+        val today = LocalDate.of(2026, 11, 22)
+        val todayIso = today.toString()
+        val tickets = listOf(
+            Ticket("t_nodate", "Sem prazo", priority = Priority.P1),
+            Ticket("t_done", "Já feita hoje", completed = true, deadline = "2026-11-22", time = "08:00"),
+            Ticket("t_future", "Palestra quinta", deadline = "2026-11-26"),
+            Ticket("t_tomorrow_late", "Ir pro colégio", deadline = "2026-11-23", time = "14:00"),
+            Ticket("t_tomorrow_early", "Exame médico", deadline = "2026-11-23", time = "09:00"),
+            Ticket("t_today", "Comprar pão", deadline = "2026-11-22", time = "19:00")
+        )
+
+        val sorted = com.aragao.vab.core.markdown.TicketScheduleHelper.sortByDate(tickets, todayIso)
+        assertEquals(
+            listOf("t_today", "t_tomorrow_early", "t_tomorrow_late", "t_future", "t_nodate", "t_done"),
+            sorted.map { it.id }
+        )
+
+        assertEquals("Hoje 19:00", com.aragao.vab.core.markdown.TicketScheduleHelper.formatCompactSchedule(tickets[5], today))
+        assertEquals("Amanhã 09:00", com.aragao.vab.core.markdown.TicketScheduleHelper.formatCompactSchedule(tickets[4], today))
+        assertEquals("Quinta", com.aragao.vab.core.markdown.TicketScheduleHelper.formatCompactSchedule(tickets[2], today))
+        assertEquals("Próxima Terça", com.aragao.vab.core.markdown.TicketScheduleHelper.formatNaturalDate(LocalDate.of(2026, 12, 1), today))
+        assertEquals("Próximo Domingo", com.aragao.vab.core.markdown.TicketScheduleHelper.formatNaturalDate(LocalDate.of(2026, 11, 29), today))
+        assertEquals("15/12", com.aragao.vab.core.markdown.TicketScheduleHelper.formatNaturalDate(LocalDate.of(2026, 12, 15), today))
+        assertNull(com.aragao.vab.core.markdown.TicketScheduleHelper.formatCompactSchedule(tickets[0], today))
+        assertEquals("08:30", com.aragao.vab.core.markdown.TicketScheduleHelper.normalizeTypedTime("8:30"))
+        assertEquals("09:00", com.aragao.vab.core.markdown.TicketScheduleHelper.normalizeTypedTime("9h"))
+    }
+
+    @Test
+    fun `SPEC-42 relative time like em 10 minutos computes exact clock time strips duration from title and triggers reminder on time`() {
+        val today = LocalDate.of(2026, 11, 22)
+        val now = LocalTime.of(18, 20)
+        val sections = listOf(SectionRuleConfig("Geral", "Rotina"))
+        val emptyBoard = MarkdownBoard(sections = listOf(BoardSection("Geral")))
+
+        // 1) "eu iria comer pão em 10 minutos" -> 18:30 hoje, sem disparar 30m antes imediatamente
+        val rel10 = BoardPatchEngine.extractRelativeScheduleFromText("eu iria comer pão em 10 minutos", today, now)
+        assertEquals("2026-11-22" to "18:30", rel10)
+        assertEquals("Comer pão", BoardPatchEngine.cleanSpokenTitle("eu iria comer pão em 10 minutos"))
+
+        val prepared = TaskInferenceInput.prepare("comer pão em 10 minutos", emptyBoard, sections, "", emptyList(), emptyList(), today, now)
+        assertTrue(prepared.user.contains("2026-11-22") && prepared.user.contains("18:30"))
+
+        val decision = DecisionPayload(
+            reasoning = "Nova tarefa",
+            status = "VALIDO",
+            operations = listOf(TicketOperation(op = "create", section = "Geral", priority = "P2", title = "Comer pão"))
+        )
+        val plan = TaskInferenceInput.resolveDecision("comer pão em 10 minutos", emptyBoard, sections, today, decision, now = now)
+        val outcome = TaskInferenceInput.applyDecision(emptyBoard, plan, sections, "comer pão em 10 minutos", today, now)
+        val saved = outcome.updatedBoard.sections.single().tickets.single()
+        assertEquals("Comer pão", saved.title)
+        assertEquals("2026-11-22", saved.deadline)
+        assertEquals("18:30", saved.time)
+        assertEquals(0, saved.reminderHours)
+
+        // 2) Não dispara imediatamente às 18:20, mas dispara exatamente às 18:30
+        val zone = ZoneId.of("America/Sao_Paulo")
+        val atCreationMs = java.time.LocalDateTime.of(today, now).atZone(zone).toInstant().toEpochMilli()
+        val atDueMs = java.time.LocalDateTime.of(today, LocalTime.of(18, 30)).atZone(zone).toInstant().toEpochMilli()
+        assertTrue(ReminderScheduleEvaluator.evaluateDueReminders(listOf("Geral" to saved), atCreationMs, today, zone, emptySet()).isEmpty())
+        val dueNow = ReminderScheduleEvaluator.evaluateDueReminders(listOf("Geral" to saved), atDueMs, today, zone, emptySet())
+        assertEquals(1, dueNow.size)
+        assertTrue(dueNow.single().title.contains("18:30") && dueNow.single().title.contains("Comer pão"))
+
+        // 3) Outras expressões relativas + virada de meia-noite
+        assertEquals("2026-11-22" to "18:50", BoardPatchEngine.extractRelativeScheduleFromText("tomar remédio em meia hora", today, now))
+        assertEquals("2026-11-22" to "20:20", BoardPatchEngine.extractRelativeScheduleFromText("estudar daqui a duas horas", today, now))
+        assertEquals("2026-11-23" to "00:15", BoardPatchEngine.extractRelativeScheduleFromText("tirar bolo do forno em 45 minutos", today, LocalTime.of(23, 30)))
+        assertEquals("2026-11-25" to null, BoardPatchEngine.extractRelativeScheduleFromText("pagar boleto daqui a 3 dias", today, now))
+
+        // 4) Regressão: "ir para o colégio amanhã às 7 horas da manhã às 8 horas na realidade" -> 08:00 (não 07:00)
+        val selfCorrected = "ir para o colégio amanhã às 7 horas da manhã às 8 horas na realidade"
+        assertEquals("08:00", BoardPatchEngine.extractExplicitTimeFromText(selfCorrected))
+        val prepSelf = TaskInferenceInput.prepare(selfCorrected, emptyBoard, sections, "", emptyList(), emptyList(), today, now)
+        assertTrue(prepSelf.user.contains("hora=08:00"))
+        assertFalse(prepSelf.user.contains("07:00"))
+    }
+
+    @Test
+    fun `SPEC-43 board sub-todos round-trip in markdown and classroom tab sorts no-due first dated middle and overdue last`() {
+        val board = MarkdownBoard(
+            sections = listOf(
+                BoardSection(
+                    name = "Geral",
+                    tickets = listOf(
+                        Ticket(
+                            id = "t_sub1",
+                            title = "Ir para o colégio",
+                            priority = Priority.P2,
+                            deadline = "2026-11-23",
+                            time = "08:00",
+                            reminderHours = 30,
+                            notes = "Prepara-se com calma. (¬‿¬ )",
+                            subTodos = listOf(
+                                com.aragao.vab.core.markdown.TicketSubTodo("st1", "Separar caderno", done = false),
+                                com.aragao.vab.core.markdown.TicketSubTodo("st2", "Carregar fone", done = true)
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        val serialized = MarkdownParser.serialize(board)
+        assertTrue(serialized.contains("  - [ ] Separar caderno"))
+        assertTrue(serialized.contains("  - [x] Carregar fone"))
+
+        val parsed = MarkdownParser.parse(serialized)
+        val ticket = parsed.sections.single().tickets.single()
+        assertEquals("Ir para o colégio", ticket.title)
+        assertEquals("Prepara-se com calma. (¬‿¬ )", ticket.notes)
+        assertEquals(2, ticket.subTodos.size)
+        assertEquals("Separar caderno", ticket.subTodos[0].text)
+        assertFalse(ticket.subTodos[0].done)
+        assertEquals("Carregar fone", ticket.subTodos[1].text)
+        assertTrue(ticket.subTodos[1].done)
+
+        // Ordem da aba Classroom: Sem data primeiro -> Hoje/Próximas por data -> Atrasadas por último (sem entregues)
+        val zone = ZoneId.of("America/Sao_Paulo")
+        val now = Instant.parse("2026-11-22T18:00:00Z")
+        val overdue = ClassroomAssignment("c1", "a_late", "Atrasada", dueEpochSeconds = Instant.parse("2026-11-20T18:00:00Z").epochSecond)
+        val todayItem = ClassroomAssignment("c1", "a_today", "Hoje", dueEpochSeconds = Instant.parse("2026-11-22T23:00:00Z").epochSecond)
+        val futureEarly = ClassroomAssignment("c1", "a_f1", "Amanhã", dueEpochSeconds = Instant.parse("2026-11-23T18:00:00Z").epochSecond)
+        val futureLate = ClassroomAssignment("c1", "a_f2", "Semana que vem", dueEpochSeconds = Instant.parse("2026-11-29T18:00:00Z").epochSecond)
+        val noDue = ClassroomAssignment("c1", "a_nodue", "Sem data", dueEpochSeconds = null)
+        val submitted = ClassroomAssignment("c1", "a_done", "Entregue", dueEpochSeconds = Instant.parse("2026-11-23T12:00:00Z").epochSecond, submissionState = "TURNED_IN")
+
+        val ordered = com.aragao.vab.core.classroom.classroomTabOrdered(
+            listOf(overdue, futureLate, submitted, todayItem, noDue, futureEarly),
+            now,
+            zone,
+            doneKeys = setOf(todayItem.key)
+        )
+        assertEquals(
+            listOf("a_nodue", "a_f1", "a_f2", "a_late", "a_today"),
+            ordered.map { it.second.id }
+        )
+    }
+
+    @Test
+    fun `SPEC-44 past schedule validator detects earlier date or time today and ignores future or completed tickets`() {
+        val now = java.time.LocalDateTime.of(2026, 11, 22, 18, 45)
+        val pastToday = Ticket("t1", "Ir ao médico", deadline = "2026-11-22", time = "10:00")
+        val pastDateOnly = Ticket("t2", "Conta antiga", deadline = "2026-11-20")
+        val futureToday = Ticket("t3", "Jantar", deadline = "2026-11-22", time = "20:00")
+        val tomorrow = Ticket("t4", "Colégio", deadline = "2026-11-23", time = "08:00")
+        val completedPast = Ticket("t5", "Já fiz", completed = true, deadline = "2026-11-22", time = "09:00")
+        val noSchedule = Ticket("t6", "Sem data")
+
+        assertTrue(ReminderScheduleEvaluator.isPastSchedule(pastToday, now))
+        assertTrue(ReminderScheduleEvaluator.isPastSchedule(pastDateOnly, now))
+        assertFalse(ReminderScheduleEvaluator.isPastSchedule(futureToday, now))
+        assertFalse(ReminderScheduleEvaluator.isPastSchedule(tomorrow, now))
+        assertFalse(ReminderScheduleEvaluator.isPastSchedule(completedPast, now))
+        assertFalse(ReminderScheduleEvaluator.isPastSchedule(noSchedule, now))
+    }
+
+    @Test
+    fun `SPEC-45 classroom auto sync policy and assistive bubble initial upper left resting position`() {
+        val baseMs = 1_700_000_000_000L
+        assertFalse(com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.shouldSyncNow(baseMs, 0, baseMs + 999_999_999L))
+        assertFalse(com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.shouldSyncNow(baseMs, 30, baseMs + 20 * 60_000L))
+        assertTrue(com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.shouldSyncNow(baseMs, 30, baseMs + 30 * 60_000L))
+        assertTrue(com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.shouldSyncNow(baseMs, 60, baseMs + 65 * 60_000L))
+        assertEquals(null, com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.nextSyncEpochMs(baseMs, 0, baseMs))
+        assertEquals(baseMs + 30 * 60_000L, com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.nextSyncEpochMs(baseMs, 30, baseMs + 5 * 60_000L))
+        assertEquals("Manual", com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.formatIntervalLabel(0))
+        assertEquals("30 min", com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.formatIntervalLabel(30))
+        assertEquals("1h", com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.formatIntervalLabel(60))
+        assertEquals("3h", com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy.formatIntervalLabel(180))
+
+        // Posição inicial: canto superior esquerdo, mais perto do meio (~36%) do que do topo
+        val restX = OverlayBoundsCalculator.targetAssistiveRestX(1080, 160, edgeMarginPx = 18, onRight = false)
+        assertEquals(18, restX)
+        val restY = OverlayBoundsCalculator.initialAssistiveRestingY(
+            screenHeightPx = 2400,
+            statusBarHeightPx = 80,
+            navBarHeightPx = 120,
+            viewHeightPx = 160,
+            topMarginPx = 60,
+            bottomMarginPx = 40
+        )
+        assertTrue("Y inicial deve ficar na metade superior mas mais próximo do meio (~864, atual=$restY)", restY in 750..960)
+    }
+
+    @Test
+    fun `SPEC-46 pending priority renders as P question mark and stays pinned at the very top`() {
+        val board = MarkdownBoard(
+            sections = listOf(
+                BoardSection(
+                    name = "Geral",
+                    tickets = listOf(
+                        Ticket("t_p1_today", "Prova hoje", priority = Priority.P1, deadline = "2026-11-22", time = "09:00"),
+                        Ticket("t_p2", "Comprar pão", priority = Priority.P2),
+                        Ticket("t_pending", "Nota instantânea", priority = Priority.PENDING, notes = "Organizando com IA...")
+                    )
+                )
+            )
+        )
+
+        val md = MarkdownParser.serialize(board, sortTickets = true)
+        assertTrue(md.contains("- [ ] **[P?]** Nota instantânea <!-- id:t_pending -->"))
+
+        val parsed = MarkdownParser.parse(md)
+        val tickets = parsed.sections.single().tickets
+        assertEquals(listOf("t_pending", "t_p1_today", "t_p2"), tickets.map { it.id })
+        assertEquals(Priority.PENDING, tickets.first().priority)
+        assertEquals("P?", tickets.first().priority.label)
+
+        val dateSorted = com.aragao.vab.core.markdown.TicketScheduleHelper.sortByDate(tickets.reversed(), "2026-11-22")
+        assertEquals(listOf("t_pending", "t_p1_today", "t_p2"), dateSorted.map { it.id })
+    }
+
+    @Test
+    fun `SPEC-47 onboarding builder builds priority tag sections profile context and Todos keeps P question mark on top`() {
+        val sections = com.aragao.vab.ui.screens.OnboardingProfileBuilder.buildSections(
+            listOf("Todos", "Trabalho", "Estudo", "Faculdade", "Exercício", "Geral", "Finanças")
+        )
+        assertEquals(
+            listOf("Trabalho", "Estudo", "Faculdade", "Exercício", "Geral", "Finanças"),
+            sections.map { it.name }
+        )
+        assertTrue(sections.first { it.name == "Faculdade" }.description.contains("faculdade", ignoreCase = true))
+
+        val ctx = com.aragao.vab.ui.screens.OnboardingProfileBuilder.buildPersonalContext(
+            displayName = "Lucas",
+            roles = listOf("Universitário", "Trabalho CLT/PJ"),
+            reminderDays = setOf(1, 2, 3, 4, 5),
+            reminderTimes = listOf("18:00", "20:00"),
+            customRoutine = "Estudo à noite e treino cedo",
+            selectedPriorities = sections.map { it.name }
+        )
+        assertTrue(ctx.contains("Lucas"))
+        assertTrue(ctx.contains("Universitário"))
+        assertTrue(ctx.contains("Seg a Sex"))
+        assertTrue(ctx.contains("18:00"))
+        assertTrue(ctx.contains("Trabalho"))
+        assertTrue(ctx.contains("P1"))
+
+        val slotDate = LocalDate.of(2026, 11, 23) // Segunda-feira (dayOfWeek = 1)
+        val slotZone = ZoneId.of("America/Sao_Paulo")
+        val slotMs = java.time.LocalDateTime.of(slotDate, LocalTime.of(18, 2)).atZone(slotZone).toInstant().toEpochMilli()
+        val slotTriggers = ReminderScheduleEvaluator.evaluatePreferredSlotReminders(
+            openTickets = listOf("Faculdade" to Ticket("t_1", "Revisar Cálculo", priority = Priority.P1)),
+            nowMs = slotMs,
+            today = slotDate,
+            zone = slotZone,
+            preferredDays = setOf(1, 3, 5),
+            preferredTimes = listOf("18:00"),
+            alreadyNotifiedKeys = emptySet()
+        )
+        assertEquals(1, slotTriggers.size)
+        assertTrue(slotTriggers.single().title.contains("18:00"))
+
+        val tagged = listOf(
+            "Trabalho" to Ticket("t_work", "Reunião hoje", priority = Priority.P1, deadline = "2026-11-22", time = "10:00"),
+            "Exercício" to Ticket("t_gym", "Treino perna", priority = Priority.P2),
+            "Geral" to Ticket("t_draft", "Nota nova", priority = Priority.PENDING)
+        )
+        val sortedAll = com.aragao.vab.core.markdown.TicketScheduleHelper.sortTaggedByDate(tagged, "2026-11-22")
+        assertEquals(listOf("t_draft", "t_work", "t_gym"), sortedAll.map { it.second.id })
+        assertEquals(listOf("Geral", "Trabalho", "Exercício"), sortedAll.map { it.first })
+    }
+
+    @Test
+    fun `SPEC-48 classroom assignment converts into normal deletable board ticket with deterministic id`() {
+        val zone = ZoneId.of("America/Sao_Paulo")
+        val now = java.time.LocalDateTime.of(2026, 11, 22, 10, 0).atZone(zone).toInstant()
+        val dueToday = java.time.LocalDateTime.of(2026, 11, 22, 23, 59).atZone(zone).toInstant().epochSecond
+        val assignment = com.aragao.vab.core.classroom.ClassroomAssignment(
+            courseId = "c1",
+            id = "a99",
+            title = "Lista 3 de Cálculo",
+            instructions = "Resolver exercícios 1 a 10",
+            dueEpochSeconds = dueToday
+        )
+        val ticket = com.aragao.vab.core.markdown.BoardRepository.buildClassroomTicket(
+            assignment = assignment,
+            courseName = "Cálculo II",
+            now = now,
+            zone = zone
+        )
+        assertTrue(ticket.id.startsWith("cr_"))
+        assertEquals(com.aragao.vab.core.markdown.BoardRepository.classroomTicketId("c1:a99"), ticket.id)
+        assertEquals("Lista 3 de Cálculo", ticket.title)
+        assertEquals(Priority.P1, ticket.priority)
+        assertEquals("2026-11-22", ticket.deadline)
+        assertEquals("23:59", ticket.time)
+        assertTrue(ticket.notes.contains("Cálculo II"))
+    }
+
+    @Test
+    fun `SPEC-49 task without matching priority section falls back to Sem definicao instead of Trabalho`() {
+        val sections = listOf(
+            SectionRuleConfig("Trabalho", "Reuniões e projetos"),
+            SectionRuleConfig("Faculdade", "Aulas e provas")
+        )
+        val board = MarkdownBoard(sections = sections.map { BoardSection(it.name) })
+        val decision = DecisionPayload(
+            operations = listOf(
+                TicketOperation(op = "create", section = null, title = "Comprar pilhas")
+            )
+        )
+        val outcome = BoardPatchEngine.applyDecision(
+            board = board,
+            decision = decision,
+            configuredSections = sections,
+            rawUserInput = "comprar pilhas"
+        )
+        val unclassified = outcome.updatedBoard.sections.firstOrNull {
+            it.name == com.aragao.vab.core.markdown.BoardRepository.UNCLASSIFIED_SECTION_NAME
+        }
+        assertTrue(unclassified != null)
+        assertEquals("Comprar pilhas", unclassified!!.tickets.single().title)
+        assertTrue(outcome.updatedBoard.sections.first { it.name == "Trabalho" }.tickets.isEmpty())
+    }
+
+    @Test
+    fun `SPEC-50 multi-section routing classifies Estudo Trabalho and Exercicio instead of forcing Geral`() {
+        val sections = com.aragao.vab.data.settings.VabSettings.PRESET_PRIORITY_SECTIONS
+        val emptyBoard = MarkdownBoard(sections = sections.map { BoardSection(it.name) })
+
+        val certOutcome = BoardPatchEngine.applyDecision(
+            board = emptyBoard,
+            decision = DecisionPayload(
+                operations = listOf(TicketOperation(op = "create", section = "Geral", title = "Tirar certificado Claude"))
+            ),
+            configuredSections = sections,
+            rawUserInput = "tirar certificado claude"
+        )
+        assertEquals(
+            "Tirar certificado Claude",
+            certOutcome.updatedBoard.sections.first { it.name == "Estudo" }.tickets.single().title
+        )
+
+        val logicOutcome = BoardPatchEngine.applyDecision(
+            board = emptyBoard,
+            decision = DecisionPayload(
+                operations = listOf(TicketOperation(op = "create", section = "Geral", title = "Estudar pra prova de lógica"))
+            ),
+            configuredSections = sections,
+            rawUserInput = "estudar pra prova de logica"
+        )
+        assertEquals(
+            "Estudar pra prova de lógica",
+            logicOutcome.updatedBoard.sections.first { it.name == "Estudo" }.tickets.single().title
+        )
+
+        val workOutcome = BoardPatchEngine.applyDecision(
+            board = emptyBoard,
+            decision = DecisionPayload(
+                operations = listOf(TicketOperation(op = "create", section = "Trabalho", title = "Enviar proposta"))
+            ),
+            configuredSections = sections,
+            rawUserInput = "enviar proposta pro cliente"
+        )
+        assertEquals(
+            "Enviar proposta",
+            workOutcome.updatedBoard.sections.first { it.name == "Trabalho" }.tickets.single().title
+        )
     }
 }

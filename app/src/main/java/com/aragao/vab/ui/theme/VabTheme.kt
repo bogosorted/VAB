@@ -46,29 +46,29 @@ data class VabColors(
 
 val DarkPetrolColors = VabColors(
     isDark = true,
-    canvasBg = Color(0xFF0A0D10),
-    cardSurface = Color(0xFF12161B),
-    mutedSurface = Color(0xFF1A2026),
-    warmSand = Color(0xFF212830),
-    terminalBg = Color(0xFF050709),
-    terminalBorder = Color(0xFF2B4A54),
-    terminalText = Color(0xFFF2F0EA),
-    ruleBorder = Color(0xFF252D36),
-    inkPrimary = Color(0xFFF2F0EA),
-    inkMuted = Color(0xFF96A0AA),
-    deepCyan = Color(0xFF174550),
-    deepCyanSoft = Color(0xFF10282F),
-    deepCyanText = Color(0xFF6BBEC9),
-    clayOrange = Color(0xFFE07A4B),
-    clayOrangeSoft = Color(0xFF291811),
-    clayOrangeBorder = Color(0xFF7D4329),
-    clayOrangeText = Color(0xFFF29D74),
-    alertCrimson = Color(0xFFE06553),
-    alertCrimsonSoft = Color(0xFF331816),
-    iconTint = Color(0xFFF2F0EA),
-    prio1Tint = Color(0xFFE86F5D),
-    prio2Tint = Color(0xFF6BBEC9),
-    prio3Tint = Color(0xFFF29D74)
+    canvasBg = Color(0xFF0A0B0E),
+    cardSurface = Color(0xFF131419),
+    mutedSurface = Color(0xFF1B1D24),
+    warmSand = Color(0xFF242731),
+    terminalBg = Color(0xFF0E1014),
+    terminalBorder = Color(0xFF282C38),
+    terminalText = Color(0xFFF4F5F8),
+    ruleBorder = Color(0xFF242731),
+    inkPrimary = Color(0xFFF4F5F8),
+    inkMuted = Color(0xFF8E93A2),
+    deepCyan = Color(0xFF272A35),
+    deepCyanSoft = Color(0xFF1D202A),
+    deepCyanText = Color(0xFFCBD0DC),
+    clayOrange = Color(0xFFF08A4B),
+    clayOrangeSoft = Color(0xFF271B14),
+    clayOrangeBorder = Color(0xFF3E2E24),
+    clayOrangeText = Color(0xFFFDBA74),
+    alertCrimson = Color(0xFFF43F5E),
+    alertCrimsonSoft = Color(0xFF2A141A),
+    iconTint = Color(0xFFF4F5F8),
+    prio1Tint = Color(0xFFFB7185),
+    prio2Tint = Color(0xFFFBBF24),
+    prio3Tint = Color(0xFF94A3B8)
 )
 
 val LightMistColors = VabColors(
@@ -93,12 +93,12 @@ val LightMistColors = VabColors(
     alertCrimson = Color(0xFFB84A39),
     alertCrimsonSoft = Color(0xFFF5DDD6),
     iconTint = null,
-    prio1Tint = null,
-    prio2Tint = null,
-    prio3Tint = null
+    prio1Tint = Color(0xFFB83B2E),
+    prio2Tint = Color(0xFFB4631E),
+    prio3Tint = Color(0xFF475C60)
 )
 
-private val LocalVabColors = staticCompositionLocalOf { DarkPetrolColors }
+private val LocalVabColors = staticCompositionLocalOf { LightMistColors }
 
 object VabPalette {
     val DeepCyan = Color(0xFF174550)
@@ -204,26 +204,26 @@ val VabTypography = Typography(
 )
 
 private val VabBrandDarkColorScheme = darkColorScheme(
-    primary = Color(0xFF174550),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF10282F),
-    onPrimaryContainer = Color(0xFF6BBEC9),
-    secondary = Color(0xFFE07A4B),
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFF291811),
-    onSecondaryContainer = Color(0xFFF29D74),
-    background = Color(0xFF0A0D10),
-    onBackground = Color(0xFFF2F0EA),
-    surface = Color(0xFF12161B),
-    onSurface = Color(0xFFF2F0EA),
-    surfaceVariant = Color(0xFF1A2026),
-    onSurfaceVariant = Color(0xFF96A0AA),
-    outline = Color(0xFF252D36),
-    outlineVariant = Color(0xFF252D36),
-    error = Color(0xFFE06553),
+    primary = Color(0xFFF08A4B),
+    onPrimary = Color(0xFF0A0B0E),
+    primaryContainer = Color(0xFF271B14),
+    onPrimaryContainer = Color(0xFFFDBA74),
+    secondary = Color(0xFF2C303D),
+    onSecondary = Color(0xFFF4F5F8),
+    secondaryContainer = Color(0xFF1D202A),
+    onSecondaryContainer = Color(0xFFCBD0DC),
+    background = Color(0xFF0A0B0E),
+    onBackground = Color(0xFFF4F5F8),
+    surface = Color(0xFF131419),
+    onSurface = Color(0xFFF4F5F8),
+    surfaceVariant = Color(0xFF1B1D24),
+    onSurfaceVariant = Color(0xFF8E93A2),
+    outline = Color(0xFF242731),
+    outlineVariant = Color(0xFF242731),
+    error = Color(0xFFF43F5E),
     onError = Color.White,
-    errorContainer = Color(0xFF331816),
-    onErrorContainer = Color(0xFFF5DDD6)
+    errorContainer = Color(0xFF2A141A),
+    onErrorContainer = Color(0xFFFECDD3)
 )
 
 private val VabBrandLightColorScheme = lightColorScheme(
@@ -256,7 +256,7 @@ object VabTheme {
 
 @Composable
 fun VabTheme(
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colors = if (darkTheme) DarkPetrolColors else LightMistColors

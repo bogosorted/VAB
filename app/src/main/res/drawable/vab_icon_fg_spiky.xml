@@ -3,50 +3,31 @@
     android:height="108dp"
     android:viewportWidth="512"
     android:viewportHeight="512">
-    <group
-        android:pivotX="256"
-        android:pivotY="256"
-        android:scaleX="0.68"
-        android:scaleY="0.68">
-        <path
-            android:pathData="M256.0,64.7 L279.8,151.6 L327.4,107.8 L318.6,177.5 L409.0,134.0 L356.8,207.5 L398.7,223.4 L354.9,256.0 L439.5,297.9 L354.8,303.6 L359.9,338.9 L321.0,337.5 L333.4,416.7 L278.9,356.2 L256.0,390.7 L231.4,363.9 L180.6,412.5 L194.5,333.1 L136.4,351.4 L155.6,304.3 L86.8,294.6 L154.5,256.0 L82.3,216.4 L160.8,210.2 L122.3,149.4 L188.4,171.2 L170.9,79.4 L233.9,159.0 Z"
-            android:strokeColor="#FFE07A4B"
-            android:strokeWidth="26"
-            android:strokeLineJoin="miter"
-            android:strokeMiterLimit="10" />
-        <path
-            android:pathData="M256.0,64.7 L279.8,151.6 L327.4,107.8 L318.6,177.5 L409.0,134.0 L356.8,207.5 L398.7,223.4 L354.9,256.0 L439.5,297.9 L354.8,303.6 L359.9,338.9 L321.0,337.5 L333.4,416.7 L278.9,356.2 L256.0,390.7 L231.4,363.9 L180.6,412.5 L194.5,333.1 L136.4,351.4 L155.6,304.3 L86.8,294.6 L154.5,256.0 L82.3,216.4 L160.8,210.2 L122.3,149.4 L188.4,171.2 L170.9,79.4 L233.9,159.0 Z"
-            android:strokeColor="#FFFFFF"
-            android:strokeWidth="19"
-            android:strokeLineJoin="miter"
-            android:strokeMiterLimit="10" />
-        <path
-            android:fillColor="#174550"
-            android:pathData="M256.0,64.7 L279.8,151.6 L327.4,107.8 L318.6,177.5 L409.0,134.0 L356.8,207.5 L398.7,223.4 L354.9,256.0 L439.5,297.9 L354.8,303.6 L359.9,338.9 L321.0,337.5 L333.4,416.7 L278.9,356.2 L256.0,390.7 L231.4,363.9 L180.6,412.5 L194.5,333.1 L136.4,351.4 L155.6,304.3 L86.8,294.6 L154.5,256.0 L82.3,216.4 L160.8,210.2 L122.3,149.4 L188.4,171.2 L170.9,79.4 L233.9,159.0 Z" />
-        <group
-            android:translateX="256"
-            android:translateY="256">
-            <path
-                android:pathData="M-48,-8 A14,14 0,1 0,-20 -8 A14,14 0,1 0,-48 -8 Z"
-                android:strokeColor="#FFFFFF"
-                android:strokeWidth="5" />
-            <path
-                android:fillColor="#FFFFFF"
-                android:pathData="M-38.8,-8 A4.8,4.8 0,1 0,-29.2 -8 A4.8,4.8 0,1 0,-38.8 -8 Z" />
-            <path
-                android:pathData="M20,-8 A14,14 0,1 0,48 -8 A14,14 0,1 0,20 -8 Z"
-                android:strokeColor="#FFFFFF"
-                android:strokeWidth="5" />
-            <path
-                android:fillColor="#FFFFFF"
-                android:pathData="M29.2,-8 A4.8,4.8 0,1 0,38.8 -8 A4.8,4.8 0,1 0,29.2 -8 Z" />
-            <path
-                android:pathData="M-5,13 H5 A3,3 0,0 1,8 16 V22 A3,3 0,0 1,5 25 H-5 A3,3 0,0 1,-8 22 V16 A3,3 0,0 1,-5 13 Z"
-                android:strokeColor="#FFFFFF"
-                android:strokeWidth="5" />
-            <path
-                android:fillColor="#FFE07A4B"
-                android:pathData="M56,-14 H66 V14 H56 Z" />
-        </group>
-    </group>
+    <path
+        android:fillColor="#111318"
+        android:pathData="M256,108 A148,148 0,1 0,256 404 A148,148 0,1 0,256 108 Z" />
+    <path
+        android:pathData="M256,108 A148,148 0,1 0,256 404 A148,148 0,1 0,256 108 Z"
+        android:strokeColor="#3DFFFFFF"
+        android:strokeWidth="8" />
+    <path
+        android:pathData="M334.4,130.5 A148,148 0,0 1,403.2 240.5"
+        android:strokeColor="#FFF08A4B"
+        android:strokeWidth="12"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M202,224 L202,288"
+        android:strokeColor="#99F4F5F8"
+        android:strokeWidth="26"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M256,194 L256,318"
+        android:strokeColor="#FFF4F5F8"
+        android:strokeWidth="26"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M310,224 L310,288"
+        android:strokeColor="#FFF08A4B"
+        android:strokeWidth="26"
+        android:strokeLineCap="round" />
 </vector>

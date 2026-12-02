@@ -31,11 +31,17 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import com.aragao.vab.core.ai.CloudAiProvider
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -57,11 +63,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aragao.vab.R
+import com.aragao.vab.core.ai.ModelDownloadState
+import com.aragao.vab.core.ai.ModelDownloadStatus
 import com.aragao.vab.core.ai.ModelRuntimeStatus
 import com.aragao.vab.core.buddy.BuddyDna
 import com.aragao.vab.core.buddy.FacePattern
 import com.aragao.vab.core.buddy.MonoShapeMode
 import com.aragao.vab.core.markdown.SectionRuleConfig
+import com.aragao.vab.data.classroom.ClassroomAutoSyncPolicy
 import com.aragao.vab.data.settings.VabSettings
 import com.aragao.vab.ui.components.MonoBuddyView
 import com.aragao.vab.ui.theme.VabTheme
@@ -81,6 +90,9 @@ fun SettingsScreen(
     onSetDarkBrandIcon: (Boolean) -> Unit,
     onPinBuddyIcon: () -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
+    onSetSilentTaskCreatedNotification: (Boolean) -> Unit = {},
+    onSetClassroomAutoSyncMinutes: (Int) -> Unit = {},
+    onExitAppCompletely: () -> Unit = {},
     onToggleNativeSpeech: (Boolean) -> Unit,
     onRemoveBuddyMemory: (String) -> Unit,
     onClearBuddyMemories: () -> Unit,
@@ -91,7 +103,14 @@ fun SettingsScreen(
     onImportCustomGguf: (Uri) -> Unit,
     onResetDefaultGguf: () -> Unit,
     onImportCustomWhisper: (Uri) -> Unit,
-    onResetDefaultWhisper: () -> Unit
+    onResetDefaultWhisper: () -> Unit,
+    cloudTestMessage: String? = null,
+    onUpdateCloudAiConfig: (provider: String, apiKey: String, model: String, enabled: Boolean) -> Unit = { _, _, _, _ -> },
+    onTestCloudAiConnection: (provider: String, apiKey: String, model: String) -> Unit = { _, _, _ -> },
+    downloadState: ModelDownloadState = ModelDownloadState(),
+    onStartModelDownload: () -> Unit = {},
+    onCancelModelDownload: () -> Unit = {},
+    onReopenOnboarding: () -> Unit = {}
 ) {
     val colors = VabTheme.colors
     val context = LocalContext.current
@@ -126,6 +145,12 @@ fun SettingsScreen(
     var personalCtxDraft by remember(settings.personalContext) { mutableStateOf(settings.personalContext) }
     var newSectionName by remember { mutableStateOf("") }
     var newSectionRule by remember { mutableStateOf("") }
+    var cloudProviderDraft by remember(settings.cloudApiProvider) { mutableStateOf(settings.cloudApiProvider) }
+    var cloudKeyDraft by remember(settings.cloudApiKey) { mutableStateOf(settings.cloudApiKey) }
+    var cloudModelDraft by remember(settings.cloudApiModel) { mutableStateOf(settings.cloudApiModel) }
+    var cloudEnabledDraft by remember(settings.useCloudAiWhenAvailable) { mutableStateOf(settings.useCloudAiWhenAvailable) }
+    var showCloudKey by remember { mutableStateOf(false) }
+    var cloudSavedFeedback by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -153,40 +178,21 @@ fun SettingsScreen(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1) Essenciais: Tema, Bolha Flutuante, Voz e Permissões pendentes
+        // 1) Preferências principais (simples e diretas)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, colors.clayOrangeBorder),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, colors.ruleBorder),
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(modifier = Modifier.size(54.dp)) {
-                            MonoBuddyView(
-                                mode = MonoShapeMode.SPIKY14,
-                                facePattern = activePattern,
-                                drawDarkStageBg = true,
-                                cornerRadiusDp = 8f,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Configurações do Buddy",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.inkPrimary
-                            )
-                            Text(
-                                text = modelStatus.slmModelFile?.name ?: "Qwen3 local pronto",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.clayOrangeText
-                            )
-                        }
-                    }
+                    Text(
+                        text = "Preferências",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.inkPrimary
+                    )
 
                     if (!canOverlay || !hasMicPermission) {
                         Spacer(modifier = Modifier.height(10.dp))
@@ -206,7 +212,7 @@ fun SettingsScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Liberar sobreposição (Buddy flutuante)")
+                            Text("Permitir bolha por cima dos apps")
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -215,10 +221,10 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = onRequestMicPermission,
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, colors.clayOrangeBorder),
+                            border = BorderStroke(1.dp, colors.ruleBorder),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Liberar microfone", color = colors.inkPrimary)
+                            Text("Permitir microfone", color = colors.inkPrimary)
                         }
                     }
 
@@ -230,12 +236,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Modo Escuro (Obsidian)",
+                                text = "Modo escuro",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.inkPrimary
                             )
                             Text(
-                                text = "Desmarque para tema claro Papel Névoa",
+                                text = "Alterna entre visual escuro e claro",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkMuted
                             )
@@ -257,12 +263,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Buddy Flutuante",
+                                text = "Atalho flutuante",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.inkPrimary
                             )
                             Text(
-                                text = "Bolha por cima dos apps para ditar e organizar",
+                                text = "Mostra a bolha do VAB por cima dos outros apps",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkMuted
                             )
@@ -293,19 +299,305 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Ditado Google (SpeechRecognizer)",
+                                text = "Aviso silencioso ao criar tarefa",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.inkPrimary
                             )
                             Text(
-                                text = "Reconhecimento nativo do sistema",
+                                text = "Notifica sem som quando terminar (desligue para som normal)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkMuted
                             )
                         }
                         Switch(
-                            checked = settings.useNativeAndroidSpeech,
-                            onCheckedChange = onToggleNativeSpeech
+                            checked = settings.silentTaskCreatedNotification,
+                            onCheckedChange = onSetSilentTaskCreatedNotification
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Atualizar Classroom automaticamente",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.inkPrimary
+                        )
+                        Text(
+                            text = "Busca novas atividades em segundo plano",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ClassroomAutoSyncPolicy.OPTIONS_MINUTES.forEach { minutes ->
+                                val selected = settings.classroomAutoSyncMinutes == minutes
+                                androidx.compose.material3.Surface(
+                                    color = if (selected) colors.clayOrangeSoft else colors.mutedSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) colors.clayOrange else colors.ruleBorder
+                                    ),
+                                    modifier = Modifier.clickable { onSetClassroomAutoSyncMinutes(minutes) }
+                                ) {
+                                    Text(
+                                        text = ClassroomAutoSyncPolicy.formatIntervalLabel(minutes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) colors.clayOrangeText else colors.inkPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = onExitAppCompletely,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, colors.alertCrimson),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Sair do VAB (fechar bolha e encerrar)",
+                            color = colors.alertCrimson
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1.4) IA 100% Offline (Qwen3 1.7B Q4 com thinking + refazer introdução)
+        item {
+            val installedModelName = modelStatus.slmModelFile?.name
+            val hasRecommendedQwen3 = installedModelName?.contains("qwen3", ignoreCase = true) == true ||
+                installedModelName?.equals("qwen-default.gguf", ignoreCase = true) == true
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (hasRecommendedQwen3) colors.deepCyan else colors.clayOrangeBorder),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "IA Offline (Qwen3 1.7B • Q4)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.inkPrimary
+                    )
+                    Text(
+                        text = when {
+                            downloadState.isDownloading ->
+                                "Baixando em segundo plano: ${downloadState.progressPercent}% (${downloadState.formattedProgress()})"
+                            installedModelName != null ->
+                                "Modelo pronto: $installedModelName • raciocínio completo em 2 threads de fundo e libera a RAM ao terminar."
+                            else ->
+                                "Baixe o modelo Qwen3 1.7B (~1,03 GB) em segundo plano para organizar 100% offline sem travar o aparelho."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted
+                    )
+
+                    if (downloadState.isDownloading) {
+                        LinearProgressIndicator(
+                            progress = { (downloadState.progressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp),
+                            color = colors.clayOrange,
+                            trackColor = colors.ruleBorder.copy(alpha = 0.45f)
+                        )
+                    } else if (downloadState.status == ModelDownloadStatus.ERROR && !downloadState.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = downloadState.errorMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.alertCrimson
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (downloadState.isDownloading) {
+                            OutlinedButton(
+                                onClick = onCancelModelDownload,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, colors.alertCrimson)
+                            ) {
+                                Text("Pausar download", color = colors.alertCrimson)
+                            }
+                        } else if (!hasRecommendedQwen3) {
+                            Button(
+                                onClick = onStartModelDownload,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    if (downloadState.status == ModelDownloadStatus.CANCELLED || downloadState.status == ModelDownloadStatus.ERROR)
+                                        "Continuar download Qwen3"
+                                    else
+                                        "Baixar Qwen3 1.7B"
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onReopenOnboarding,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.ruleBorder)
+                        ) {
+                            Text("Refazer introdução", color = colors.inkPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1.5) IA mais forte (Chave API na nuvem opcional)
+        item {
+            val activeProvider = remember(cloudProviderDraft) { CloudAiProvider.fromId(cloudProviderDraft) }
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (settings.cloudApiKey.isNotBlank()) colors.deepCyan else colors.ruleBorder),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "IA mais forte (Chave API)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.inkPrimary
+                            )
+                            Text(
+                                text = "Opcional: usa Gemini, OpenAI ou Groq para organizar tarefas na nuvem.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkMuted
+                            )
+                        }
+                        Switch(
+                            checked = cloudEnabledDraft,
+                            onCheckedChange = { enabled ->
+                                cloudEnabledDraft = enabled
+                                onUpdateCloudAiConfig(cloudProviderDraft, cloudKeyDraft, cloudModelDraft, enabled)
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CloudAiProvider.entries.forEach { provider ->
+                            val selected = cloudProviderDraft.equals(provider.id, ignoreCase = true)
+                            androidx.compose.material3.Surface(
+                                color = if (selected) colors.deepCyan else colors.mutedSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (selected) colors.deepCyan else colors.ruleBorder),
+                                modifier = Modifier.clickable {
+                                    cloudProviderDraft = provider.id
+                                    cloudSavedFeedback = false
+                                }
+                            ) {
+                                Text(
+                                    text = provider.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) androidx.compose.ui.graphics.Color.White else colors.inkPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = cloudKeyDraft,
+                        onValueChange = { typed ->
+                            cloudKeyDraft = typed
+                            cloudSavedFeedback = false
+                            CloudAiProvider.detectFromApiKey(typed)?.let { detected ->
+                                cloudProviderDraft = detected.id
+                            }
+                        },
+                        label = { Text("Chave API (${activeProvider.label})") },
+                        placeholder = { Text(activeProvider.keyHint) },
+                        singleLine = true,
+                        visualTransformation = if (showCloudKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showCloudKey = !showCloudKey }) {
+                                Icon(
+                                    imageVector = if (showCloudKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showCloudKey) "Ocultar chave" else "Mostrar chave"
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+
+                    OutlinedTextField(
+                        value = cloudModelDraft,
+                        onValueChange = {
+                            cloudModelDraft = it
+                            cloudSavedFeedback = false
+                        },
+                        label = { Text("Modelo (opcional)") },
+                        placeholder = { Text("Padrão: ${activeProvider.defaultModel}") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                onUpdateCloudAiConfig(cloudProviderDraft, cloudKeyDraft, cloudModelDraft, cloudEnabledDraft)
+                                cloudSavedFeedback = true
+                            },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Salvar chave")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateCloudAiConfig(cloudProviderDraft, cloudKeyDraft, cloudModelDraft, cloudEnabledDraft)
+                                onTestCloudAiConnection(cloudProviderDraft, cloudKeyDraft, cloudModelDraft)
+                            },
+                            enabled = cloudKeyDraft.isNotBlank(),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Testar")
+                        }
+                    }
+
+                    if (!cloudTestMessage.isNullOrBlank()) {
+                        Text(
+                            text = cloudTestMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (cloudTestMessage.contains("conectado", ignoreCase = true)) {
+                                colors.deepCyanText
+                            } else {
+                                colors.clayOrangeText
+                            }
+                        )
+                    } else if (cloudSavedFeedback) {
+                        Text(
+                            text = "Chave API salva!",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.deepCyanText
                         )
                     }
                 }
@@ -316,8 +608,8 @@ fun SettingsScreen(
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, colors.clayOrangeBorder),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, colors.ruleBorder),
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -328,12 +620,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Memórias sobre você",
+                                text = "O que o VAB sabe sobre você",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.inkPrimary
                             )
                             Text(
-                                text = "Fatos duradouros (estudos, hobbies, projetos) usados pela IA.",
+                                text = "Fatos salvos para organizar melhor suas tarefas.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkMuted
                             )
@@ -393,8 +685,8 @@ fun SettingsScreen(
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, colors.clayOrangeBorder),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, colors.ruleBorder),
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -405,12 +697,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Abas do quadro",
+                                text = "Abas",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.inkPrimary
                             )
                             Text(
-                                text = "Onde o Buddy classifica suas tarefas.",
+                                text = "Listas onde suas tarefas ficam separadas.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkMuted
                             )
@@ -539,8 +831,31 @@ fun SettingsScreen(
 
                     if (showAdvanced) {
                         Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Reconhecimento de voz do celular",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.inkPrimary
+                                )
+                                Text(
+                                    text = "Usa o ditado nativo do Android (mais rápido)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkMuted
+                                )
+                            }
+                            Switch(
+                                checked = settings.useNativeAndroidSpeech,
+                                onCheckedChange = onToggleNativeSpeech
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Contexto Pessoal (regras P1 / P2 / P3)",
+                            text = "Regras de prioridade da IA (P1 / P2 / P3)",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.inkPrimary
                         )

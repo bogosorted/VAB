@@ -54,10 +54,23 @@ internal class ClassroomApi(
     private fun encodeCourseId(id: String): String =
         URLEncoder.encode(id, Charsets.UTF_8.name()).replace("+", "%20")
 
-    suspend fun loadFeed(token: String): ClassroomFeed = withContext(Dispatchers.IO) {
-        val profile = get<Profile>(token, "userProfiles/me", "fields" to "id,emailAddress")
-        val account = ClassroomAccount(profile.id, profile.emailAddress)
-        if (account.id.isBlank() || account.email.isBlank()) throw IOException("Conta do Classroom incompleta")
+    suspend fun loadFeed(token: String, fallbackEmail: String? = null): ClassroomFeed = withContext(Dispatchers.IO) {
+        val profile = try {
+            get<Profile>(token, "userProfiles/me", "fields" to "id,emailAddress,name(fullName)")
+        } catch (error: ClassroomHttpException) {
+            if (error.status == 403 && !fallbackEmail.isNullOrBlank()) {
+                Profile(id = fallbackEmail, emailAddress = fallbackEmail)
+            } else {
+                throw error
+            }
+        }
+        val resolvedEmail = profile.emailAddress.ifBlank {
+            fallbackEmail?.takeIf(String::isNotBlank)
+                ?: profile.name?.fullName?.takeIf(String::isNotBlank)
+                ?: "Conta Google (${profile.id})"
+        }
+        val account = ClassroomAccount(profile.id.ifBlank { resolvedEmail }, resolvedEmail)
+        if (account.id.isBlank()) throw IOException("Conta do Classroom incompleta")
         val courses = loadPages(
             fetch = { pageToken ->
                 get<CoursePage>(
@@ -131,7 +144,10 @@ internal class ClassroomApi(
     ): T = json.decodeFromString(fetchJson(token, path, query.toList()))
 
     @Serializable
-    private data class Profile(val id: String, val emailAddress: String)
+    private data class ProfileName(val fullName: String = "")
+
+    @Serializable
+    private data class Profile(val id: String = "", val emailAddress: String = "", val name: ProfileName? = null)
 
     @Serializable
     private data class CoursePage(val courses: List<Course> = emptyList(), val nextPageToken: String? = null)
@@ -245,6 +261,7 @@ private suspend fun fetchClassroomJson(
         val status = connection.responseCode
         if (status !in 200..299) {
             val body = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            android.util.Log.w("ClassroomApi", "HTTP $status em $path: $body")
             throw ClassroomHttpException.fromResponse(status, body)
         }
         connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }

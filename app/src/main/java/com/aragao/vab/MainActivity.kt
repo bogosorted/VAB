@@ -18,6 +18,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -75,34 +76,64 @@ import com.aragao.vab.core.buddy.AppIconManager
 import com.aragao.vab.core.buddy.BuddyVisualState
 import com.aragao.vab.core.buddy.FacePattern
 import com.aragao.vab.data.queue.QueueStatus
+import com.aragao.vab.overlay.VabNotificationCenter
 import com.aragao.vab.ui.ClassroomViewModel
 import com.aragao.vab.ui.VabViewModel
 import com.aragao.vab.ui.screens.BoardScreen
 import com.aragao.vab.ui.screens.ClassroomScreen
+import com.aragao.vab.ui.screens.OnboardingScreen
 import com.aragao.vab.ui.screens.QueueScreen
 import com.aragao.vab.ui.screens.SettingsScreen
 import com.aragao.vab.ui.screens.TaskChoiceDialog
 import com.aragao.vab.ui.theme.VabTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.time.LocalDate
 
 class MainActivity : ComponentActivity() {
+    private val pendingEditScheduleTicketId = MutableStateFlow<String?>(null)
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val ticketId = intent?.getStringExtra(VabNotificationCenter.EXTRA_EDIT_SCHEDULE_TICKET_ID)
+            ?.takeIf { it.isNotBlank() }
+        if (ticketId != null) {
+            pendingEditScheduleTicketId.value = ticketId
+            intent.removeExtra(VabNotificationCenter.EXTRA_EDIT_SCHEDULE_TICKET_ID)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        handleIncomingIntent(intent)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.parseColor("#FF0A0D10")),
-            navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B"))
+            statusBarStyle = SystemBarStyle.light(
+                Color.parseColor("#FFF9F7F0"),
+                Color.parseColor("#FFCDD0C2")
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                Color.parseColor("#FFF9F7F0"),
+                Color.parseColor("#FFCDD0C2")
+            )
         )
 
         setContent {
             val vm: VabViewModel = viewModel()
-            val settings by vm.settingsFlow.collectAsState()
+            val loadedSettings by vm.loadedSettingsFlow.collectAsState()
+            val settings = loadedSettings ?: com.aragao.vab.data.settings.VabSettings()
+            val downloadState by vm.modelDownloadStateFlow.collectAsState()
 
             LaunchedEffect(settings.darkTheme) {
                 if (settings.darkTheme) {
                     enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B")),
-                        navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#FF12161B"))
+                        statusBarStyle = SystemBarStyle.dark(Color.parseColor("#FF131419")),
+                        navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#FF131419"))
                     )
                 } else {
                     enableEdgeToEdge(
@@ -124,8 +155,10 @@ class MainActivity : ComponentActivity() {
 
                 val classroomVm: ClassroomViewModel = viewModel()
                 ClassroomAuthorizationHost(classroomVm)
+                val classroomUi by classroomVm.ui.collectAsStateWithLifecycle()
                 val screenState = rememberSaveableStateHolder()
                 var showClassroom by rememberSaveable { mutableStateOf(false) }
+                var selectedClassroomAssignmentKey by rememberSaveable { mutableStateOf<String?>(null) }
                 var showTopDrawer by remember { mutableStateOf(false) }
                 var drawerTab by remember { mutableIntStateOf(0) } // 0=Bastidores | 1=Buddy & Ajustes
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -152,7 +185,10 @@ class MainActivity : ComponentActivity() {
                             context,
                             Manifest.permission.RECORD_AUDIO
                         ) == PackageManager.PERMISSION_GRANTED
-                    if (!Settings.canDrawOverlays(context) && !onboardingPrefs.getBoolean("asked_overlay_on_start", false)) {
+                    if (!Settings.canDrawOverlays(context) &&
+                        loadedSettings?.onboardingCompleted == true &&
+                        !onboardingPrefs.getBoolean("asked_overlay_on_start", false)
+                    ) {
                         showStartupOverlayDialog = true
                     }
                 }
@@ -172,7 +208,20 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(Unit) {
+                val startModelDownloadWithNotification: () -> Unit = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                    }
+                    vm.startRecommendedModelDownload()
+                }
+
+                LaunchedEffect(loadedSettings?.onboardingCompleted) {
+                    if (loadedSettings?.onboardingCompleted != true) return@LaunchedEffect
                     val toRequest = mutableListOf<String>()
                     if (!hasMicPerm) {
                         toRequest.add(Manifest.permission.RECORD_AUDIO)
@@ -203,12 +252,31 @@ class MainActivity : ComponentActivity() {
                 val isTypingInApp by vm.isTypingInApp.collectAsState()
                 val voiceAmplitude by vm.inAppAmplitude.collectAsState()
                 val liveSpeechPreview by vm.liveSpeechPreviewFlow.collectAsState()
+                val pendingVoiceDraft by vm.pendingVoiceDraftFlow.collectAsState()
                 val celebrationTs by vm.celebrationTimestampFlow.collectAsState()
                 val importingModel by vm.importingModel.collectAsState()
+                val cloudTestMessage by vm.cloudTestMessage.collectAsState()
                 val latestInvalidNotice by vm.latestInvalidNoticeFlow.collectAsState()
                 val latestMemoryNotice by vm.latestMemoryNoticeFlow.collectAsState()
+                val latestPastScheduleTicket by vm.latestPastScheduleTicketFlow.collectAsState()
+                val requestedEditScheduleTicketId by pendingEditScheduleTicketId.collectAsState()
                 val rawEditorLocked by vm.isRawEditorLockedFlow.collectAsState()
                 val pendingTaskChoice = queueItems.filter { it.status == QueueStatus.WAITING_TASK_CHOICE }.minByOrNull { it.id }
+
+                LaunchedEffect(requestedEditScheduleTicketId) {
+                    if (requestedEditScheduleTicketId != null) {
+                        showClassroom = false
+                        showTopDrawer = false
+                    }
+                }
+
+                val exitAppCompletely: () -> Unit = {
+                    showTopDrawer = false
+                    vm.exitAppCompletely {
+                        finishAndRemoveTask()
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }
+                }
 
                 LaunchedEffect(buddyDna, settings.darkBrandIcon) {
                     AppIconManager.updateActivityTaskDescription(this@MainActivity, buddyDna, settings.darkBrandIcon)
@@ -248,9 +316,41 @@ class MainActivity : ComponentActivity() {
                         .statusBarsPadding()
                         .navigationBarsPadding()
                 ) {
-                    if (showClassroom) {
+                    if (loadedSettings == null) {
+                        // Aguarda leitura inicial do DataStore sem piscar telas
+                    } else if (!loadedSettings!!.onboardingCompleted) {
+                        OnboardingScreen(
+                            facePattern = facePattern,
+                            downloadState = downloadState,
+                            isModelInstalled = modelStatus.slmModelFile?.name?.let {
+                                it.contains("qwen3", ignoreCase = true) || it.equals("qwen-default.gguf", ignoreCase = true)
+                            } == true,
+                            initialSections = settings.sections,
+                            isFloatingBubbleEnabled = settings.floatingBubbleEnabled,
+                            onToggleFloatingBubble = vm::setFloatingBubbleEnabled,
+                            onStartModelDownload = startModelDownloadWithNotification,
+                            onCancelModelDownload = vm::cancelRecommendedModelDownload,
+                            onComplete = { chosenSections, builtContext, initialMemories, reminderDays, reminderTimes ->
+                                onboardingPrefs.edit().putBoolean("asked_overlay_on_start", true).apply()
+                                vm.completeOnboarding(
+                                    sections = chosenSections,
+                                    personalContext = builtContext,
+                                    initialMemories = initialMemories,
+                                    preferredReminderDays = reminderDays,
+                                    preferredReminderTimes = reminderTimes
+                                )
+                            }
+                        )
+                    } else if (showClassroom) {
                         screenState.SaveableStateProvider("classroom") {
-                            ClassroomScreen(classroomVm, onBack = { showClassroom = false })
+                            ClassroomScreen(
+                                vm = classroomVm,
+                                initialAssignmentKey = selectedClassroomAssignmentKey,
+                                onBack = {
+                                    selectedClassroomAssignmentKey = null
+                                    showClassroom = false
+                                }
+                            )
                         }
                     } else {
                         screenState.SaveableStateProvider("board") {
@@ -260,6 +360,10 @@ class MainActivity : ComponentActivity() {
                                 audioAmplitude = voiceAmplitude,
                                 isRecordingVoice = isRecordingVoice,
                                 liveSpeechPreview = liveSpeechPreview,
+                                pendingVoiceDraft = pendingVoiceDraft,
+                                onConfirmVoiceDraftNow = vm::confirmPendingVoiceDraftNow,
+                                onCancelVoiceDraft = vm::cancelPendingVoiceDraft,
+                                onEditVoiceDraft = vm::takePendingVoiceDraftForEdit,
                                 isTypingInApp = isTypingInApp,
                                 activeQueueCount = activeQueueCount,
                                 liveThinking = liveThinking,
@@ -269,22 +373,50 @@ class MainActivity : ComponentActivity() {
                                 queueItems = queueItems,
                                 latestInvalidNotice = latestInvalidNotice,
                                 latestMemoryNotice = latestMemoryNotice,
+                                latestPastScheduleTicket = latestPastScheduleTicket,
+                                requestedEditScheduleTicketId = requestedEditScheduleTicketId,
+                                onConsumeRequestedEditSchedule = { pendingEditScheduleTicketId.value = null },
                                 hasMicPermission = hasMicPerm,
                                 onRequestMicPermission = {
                                     permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                 },
                                 onDismissInvalidNotice = vm::dismissInvalidNotice,
                                 onDismissMemoryNotice = vm::dismissMemoryNotice,
+                                onDismissPastScheduleNotice = vm::dismissPastScheduleNotice,
                                 onOpenTopDrawer = { openQueueFirst ->
                                     drawerTab = if (openQueueFirst) 0 else 1
                                     if (drawerTab == 1) vm.refreshModels()
                                     showTopDrawer = true
                                 },
-                                onOpenClassroom = { showClassroom = true },
+                                classroomFeed = classroomUi.storage.feed,
+                                classroomWorkMap = classroomUi.storage.feed?.account?.id
+                                    ?.let { classroomUi.storage.accounts[it] }
+                                    .orEmpty(),
+                                isClassroomSyncing = classroomUi.syncing,
+                                onOpenClassroom = {
+                                    selectedClassroomAssignmentKey = null
+                                    showClassroom = true
+                                },
+                                onOpenClassroomAssignment = { assignmentKey ->
+                                    selectedClassroomAssignmentKey = assignmentKey
+                                    showClassroom = true
+                                },
+                                onRefreshClassroom = {
+                                    classroomVm.authorize(chooseAccount = false)
+                                },
+                                onAddClassroomTodo = classroomVm::addTodo,
+                                onToggleClassroomTodo = classroomVm::toggleTodo,
+                                onRemoveClassroomTodo = classroomVm::removeTodo,
+                                onSetClassroomPriority = classroomVm::setPriority,
+                                onToggleClassroomDone = classroomVm::toggleAssignmentDone,
                                 onToggleTicket = vm::toggleTicket,
                                 onDeleteTicket = vm::deleteTicket,
+                                onClearCompletedInSection = vm::clearCompletedInSection,
                                 onUpdateTicketInline = vm::updateTicketInline,
                                 onUpdateTicketSchedule = vm::updateTicketSchedule,
+                                onAddTicketSubTodo = vm::addTicketSubTodo,
+                                onToggleTicketSubTodo = vm::toggleTicketSubTodo,
+                                onRemoveTicketSubTodo = vm::removeTicketSubTodo,
                                 onCreateManualNote = vm::createManualNote,
                                 onAddSectionTab = vm::addSectionTab,
                                 onRemoveSectionTab = vm::removeSectionTab,
@@ -295,21 +427,26 @@ class MainActivity : ComponentActivity() {
                                 onStartVoiceRecord = { vm.startInAppVoiceRecording(holdToTalk = true) },
                                 onSetVoiceHoldMode = vm::setInAppVoiceHoldMode,
                                 onFinishVoiceRecord = vm::finishInAppVoiceRecording,
-                                onCancelVoiceRecord = vm::cancelInAppVoiceRecording
+                                onCancelVoiceRecord = vm::cancelInAppVoiceRecording,
+                                downloadState = downloadState,
+                                hasLocalModel = modelStatus.slmModelFile != null,
+                                hasCloudApiKey = settings.cloudApiKey.isNotBlank(),
+                                onStartModelDownload = startModelDownloadWithNotification,
+                                onCancelModelDownload = vm::cancelRecommendedModelDownload
                             )
                         }
                     }
 
-                    // Visão 2: Gaveta Superior (Bastidores + Buddy & Ajustes)
+                    // Visão 2: Gaveta Superior (Bastidores + Buddy & Ajustes) — animação rápida
                     AnimatedVisibility(
                         visible = showTopDrawer,
-                        enter = fadeIn(),
-                        exit = fadeOut()
+                        enter = fadeIn(animationSpec = tween(100)),
+                        exit = fadeOut(animationSpec = tween(90))
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(androidx.compose.ui.graphics.Color(0xFF0A1417).copy(alpha = 0.62f))
+                                .background(androidx.compose.ui.graphics.Color(0xFF0A0B0E).copy(alpha = 0.65f))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
@@ -319,8 +456,8 @@ class MainActivity : ComponentActivity() {
 
                     AnimatedVisibility(
                         visible = showTopDrawer,
-                        enter = slideInVertically(initialOffsetY = { -it }),
-                        exit = slideOutVertically(targetOffsetY = { -it })
+                        enter = slideInVertically(animationSpec = tween(120), initialOffsetY = { -it }),
+                        exit = slideOutVertically(animationSpec = tween(100), targetOffsetY = { -it })
                     ) {
                         Surface(
                             color = colors.canvasBg,
@@ -356,18 +493,33 @@ class MainActivity : ComponentActivity() {
                                                     color = colors.inkPrimary
                                                 )
                                             }
-                                            Surface(
-                                                color = colors.mutedSurface,
-                                                shape = RoundedCornerShape(6.dp),
-                                                border = BorderStroke(1.dp, colors.ruleBorder),
-                                                modifier = Modifier.clickable { showTopDrawer = false }
-                                            ) {
-                                                Text(
-                                                    text = "Fechar",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = colors.inkPrimary,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                                )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Surface(
+                                                    color = colors.alertCrimsonSoft,
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    border = BorderStroke(1.dp, colors.alertCrimson),
+                                                    modifier = Modifier.clickable { exitAppCompletely() }
+                                                ) {
+                                                    Text(
+                                                        text = "Sair",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = colors.alertCrimson,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    )
+                                                }
+                                                Surface(
+                                                    color = colors.mutedSurface,
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    border = BorderStroke(1.dp, colors.ruleBorder),
+                                                    modifier = Modifier.clickable { showTopDrawer = false }
+                                                ) {
+                                                    Text(
+                                                        text = "Fechar",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = colors.inkPrimary,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    )
+                                                }
                                             }
                                         }
 
@@ -459,6 +611,7 @@ class MainActivity : ComponentActivity() {
                                             onUndo = vm::undoQueueItem,
                                             onReprocess = vm::reprocessQueueItem,
                                             onCancel = vm::cancelQueueItem,
+                                            onRemove = vm::removeQueueItem,
                                             onClearHistory = vm::clearHistory
                                         )
                                     } else {
@@ -478,6 +631,9 @@ class MainActivity : ComponentActivity() {
                                                 AppIconManager.pinExactBuddyShortcut(context, buddyDna, settings.darkBrandIcon)
                                             },
                                             onToggleFloatingBubble = vm::setFloatingBubbleEnabled,
+                                            onSetSilentTaskCreatedNotification = vm::setSilentTaskCreatedNotification,
+                                            onSetClassroomAutoSyncMinutes = vm::setClassroomAutoSyncMinutes,
+                                            onExitAppCompletely = exitAppCompletely,
                                             onToggleNativeSpeech = vm::setUseNativeAndroidSpeech,
                                             onRemoveBuddyMemory = vm::removeBuddyMemory,
                                             onClearBuddyMemories = vm::clearBuddyMemories,
@@ -488,7 +644,17 @@ class MainActivity : ComponentActivity() {
                                             onImportCustomGguf = vm::importCustomGgufModel,
                                             onResetDefaultGguf = vm::resetToDefaultSlmModel,
                                             onImportCustomWhisper = vm::importCustomWhisperModel,
-                                            onResetDefaultWhisper = vm::resetToDefaultWhisperModel
+                                            onResetDefaultWhisper = vm::resetToDefaultWhisperModel,
+                                            cloudTestMessage = cloudTestMessage,
+                                            onUpdateCloudAiConfig = vm::updateCloudAiConfig,
+                                            onTestCloudAiConnection = vm::testCloudAiConnection,
+                                            downloadState = downloadState,
+                                            onStartModelDownload = startModelDownloadWithNotification,
+                                            onCancelModelDownload = vm::cancelRecommendedModelDownload,
+                                            onReopenOnboarding = {
+                                                showTopDrawer = false
+                                                vm.reopenOnboarding()
+                                            }
                                         )
                                     }
                                 }
@@ -496,7 +662,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (pendingTaskChoice != null && !showStartupOverlayDialog && !rawEditorLocked &&
+                    if (pendingTaskChoice != null && loadedSettings?.onboardingCompleted == true &&
+                        !showStartupOverlayDialog && !rawEditorLocked &&
                         !isRecordingVoice && !isTypingInApp
                     ) {
                         TaskChoiceDialog(
@@ -570,6 +737,20 @@ private fun ClassroomAuthorizationHost(vm: ClassroomViewModel) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
         vm.authorizationResult(it.data)
+    }
+    val accountPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.accountPickedResult(it.data)
+    }
+    val chooseAccountIntent = state.chooseAccountIntent
+    LaunchedEffect(chooseAccountIntent) {
+        if (chooseAccountIntent != null) {
+            vm.consumeAccountPicker()
+            try {
+                accountPickerLauncher.launch(chooseAccountIntent)
+            } catch (error: Exception) {
+                vm.authorizationFailed(error)
+            }
+        }
     }
     val resolution = state.resolution
     LaunchedEffect(resolution) {
